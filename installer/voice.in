@@ -1,0 +1,5 @@
+# Optional user-provisioned Voice Design DSP profile (not bundled in .app DMG/ZIP)
+# Enables Italian Gravitas and Classic presets via praat-parselmouth (GPL-3.0)
+scipy==1.18.1
+pyloudnorm==0.2.0
+praat-parselmouth==0.4.7

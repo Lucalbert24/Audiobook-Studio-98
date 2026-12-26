@@ -1,0 +1,390 @@
+{
+  "schemaVersion": 1,
+  "generatedAtUtc": "2026-12-26T11:39:26Z",
+  "license": {
+    "audioAssets": "CC-BY-NC-4.0",
+    "attribution": "Synthesized with Mistral AI Voxtral-4B-TTS-2603 (MLX Community 6-bit conversion) from an original literary passage written for Audiobook Studio 98.",
+    "commercialUsePermitted": false
+  },
+  "engine": {
+    "id": "voxtral-tts-mlx",
+    "modelRepository": "mlx-community/Voxtral-4B-TTS-2603-mlx-6bit",
+    "modelRevision": "11682c79d1bdda7a500fa146276459e3c6e253ad",
+    "quantization": "6-bit",
+    "sampleRateHz": 24000,
+    "runtimePackages": {
+      "mlx": "0.32.5",
+      "mlx-audio": "0.6.10",
+      "mistral-common": "1.13.1"
+    },
+    "accelerator": {
+      "enabled": true,
+      "optimizationsApplied": [
+        "acoustic_llm_proj_hoist",
+        "acoustic_precomputed_time_emb",
+        "acoustic_gqa_sdpa",
+        "acoustic_euler_mx_compile",
+        "voice_prefix_kv_cache",
+        "decoder_cached_weights_sdpa",
+        "precomputed_codebook_offsets",
+        "no_mid_loop_clear_cache"
+      ]
+    },
+    "verifiers": {
+      "primary": {
+        "repository": "mlx-community/whisper-large-v3-turbo",
+        "revision": "a4aaeec0636e6fef84abdcbe3544cb2bf7e9f6fb"
+      },
+      "secondary": {
+        "repository": "mlx-community/Qwen3-ASR-0.6B-8bit",
+        "revision": "89e96d92ba34aca20b3e29fb10cc284097d1219f"
+      }
+    }
+  },
+  "passages": {
+    "it": {
+      "title": "La lanterna dell'orologiaio",
+      "subtitle": "Brano letterario originale — Audiobook Studio 98",
+      "wordCount": 283,
+      "characterCount": 1776,
+      "text": "Il vento di novembre portava odore di sale e di resina bagnata quando Elena spinse la porta della vecchia officina sul molo. Dentro, il tempo non sembrava fermo: respirava. Decine di pendoli d'ottone oscillavano nell'ombra odorosa di cedro, ognuno con un battito diverso — alcuni rapidi come passi nella pioggia, altri lenti, solenni, quasi esitanti.\n\nDietro il banco di quercia, il vecchio Tommaso sollevò la lente d'ingrandimento dalla fronte. «Sei arrivata prima della marea» disse piano, posando una minuscola ruota dentata sul panno verde. «Credevo che avessi rinunciato a partire.»\n\nElena si avvicinò alla finestra alta che guardava il porto scuro. Le barche beccheggiavano sotto i lampioni; più oltre, dove finiva la diga di pietra, cominciava soltanto l'acqua aperta. «Ho trovato il taccuino di mio padre nello studio» rispose. Tacque un istante. «C'era scritta una sola data, e il nome di questa lanterna. Perché non me ne avete mai parlato?»\n\nTommaso sorrise appena, senza amarezza: prese dal cassetto una lanterna da sestante rivestita di vetro ambrato e ne sfiorò la ghiera consumata. «Perché certe storie non si consegnano in anticipo, Elena; aspettano che qualcuno abbia davvero bisogno di ascoltarle! Quando tuo padre riparò il faro di Punta Chiara, lasciò qui la lente gemella: voleva che ricordassi sempre da dove torna la luce quando la nebbia chiude il golfo.»\n\nAccese lo stoppino. Una fiamma calda, ferma, disegnò cerchi dorati sulle pareti di calce e sulle carte nautiche ingiallite. Fuori, la campana della banchina batté nove colpi limpidi contro il vento. Elena strinse il manico tiepido della lanterna, sentì la paura sciogliersi in una quiete improvvisa e aprì la porta verso la notte: adesso il mare non era più un confine, ma una strada illuminata."
+    },
+    "en": {
+      "title": "The Clockmaker's Lantern",
+      "subtitle": "Original literary adaptation — Audiobook Studio 98",
+      "wordCount": 316,
+      "characterCount": 1825,
+      "text": "The November wind smelled of sea salt and wet pine resin when Elena pushed open the door of the old harbor workshop. Inside, time had not stopped: it was breathing. Dozens of brass pendulums swung through the cedar-scented dusk, each keeping a cadence of its own — some brisk as footsteps in the rain, others slow, deliberate, almost hesitant.\n\nBehind the heavy oak bench, old Thomas lifted the jeweler's loupe from his brow. \"You reached the pier ahead of the tide,\" he said softly, setting a tiny escapement wheel onto the green baize cloth. \"I half believed you had given up on sailing tonight.\"\n\nElena stepped toward the tall salt-streaked window overlooking the dark basin. Fishing boats rocked beneath iron streetlamps; beyond the stone breakwater lay nothing at all except open water. \"I found my father's ledger in the attic,\" she answered. She paused for a breath. \"Only one date was underlined, beside the name of this workshop. Why did you never tell me what he left here?\"\n\nThomas offered a quiet, unhurried smile: from a deep drawer he lifted a brass sextant lantern fitted with amber glass and brushed its worn bezel with his thumb. \"Because certain stories cannot be handed over early, Elena; they wait until someone truly needs to hear them! The winter your father rebuilt the beacon at Clear Point, he entrusted its twin lens to me, so you would always remember how light finds its way home when fog seals the bay.\"\n\nHe struck a match and lit the wick. A steady golden flame cast warm rings across the whitewashed walls and faded nautical charts. Outside, the harbor bell chimed nine clear strokes against the wind. Elena closed her fingers around the warm brass handle, felt her doubt dissolve into sudden calm, and stepped out toward the water: the dark sea was no longer a boundary, only a lit road ahead."
+    }
+  },
+  "narrators": [
+    {
+      "key": "it_original",
+      "id": "original",
+      "language": "it",
+      "name": "Original",
+      "voice": "it_male",
+      "dspProfile": "none",
+      "requiresOptionalGplDspForSynthesis": false,
+      "assetFile": "it_original.m4a",
+      "assetPath": "./src/assets/voice-library/it_original.m4a",
+      "apiAudioUrl": "/api/v1/voice-library/audio?language=it&narrator=original",
+      "media": {
+        "durationSeconds": 106.62,
+        "bytes": 837715,
+        "bitRate": 62856,
+        "codec": "aac",
+        "sampleRate": 24000,
+        "channels": 1,
+        "sha256": "ba879d821baa2cff80ec8c5e608b8f9c6211928fcdd62cf9e129168e8a84f6d8"
+      },
+      "verification": {
+        "whisper": {
+          "model": "mlx-community/whisper-large-v3-turbo",
+          "revision": "a4aaeec0636e6fef84abdcbe3544cb2bf7e9f6fb",
+          "wer": 0.0209,
+          "cer": 0.0035,
+          "words": 287,
+          "repeatedTrigrams": 0,
+          "windowsVerified": 5
+        },
+        "qwen3Asr": {
+          "model": "mlx-community/Qwen3-ASR-0.6B-8bit",
+          "revision": "89e96d92ba34aca20b3e29fb10cc284097d1219f",
+          "wer": 0.0244,
+          "cer": 0.0077,
+          "words": 287,
+          "repeatedTrigrams": 0,
+          "windowsVerified": 5
+        }
+      }
+    },
+    {
+      "key": "it_gravitas",
+      "id": "gravitas",
+      "language": "it",
+      "name": "Gravitas",
+      "voice": "it_male",
+      "dspProfile": "gravitas",
+      "requiresOptionalGplDspForSynthesis": true,
+      "assetFile": "it_gravitas.m4a",
+      "assetPath": "./src/assets/voice-library/it_gravitas.m4a",
+      "apiAudioUrl": "/api/v1/voice-library/audio?language=it&narrator=gravitas",
+      "media": {
+        "durationSeconds": 111.46,
+        "bytes": 872156,
+        "bitRate": 62597,
+        "codec": "aac",
+        "sampleRate": 24000,
+        "channels": 1,
+        "sha256": "c66559aa9f95b607b2a8ab8d26a8275b3b528f6fd1c52745cbd7a8576ac284d1"
+      },
+      "verification": {
+        "whisper": {
+          "model": "mlx-community/whisper-large-v3-turbo",
+          "revision": "a4aaeec0636e6fef84abdcbe3544cb2bf7e9f6fb",
+          "wer": 0.0174,
+          "cer": 0.0028,
+          "words": 287,
+          "repeatedTrigrams": 0,
+          "windowsVerified": 5
+        },
+        "qwen3Asr": {
+          "model": "mlx-community/Qwen3-ASR-0.6B-8bit",
+          "revision": "89e96d92ba34aca20b3e29fb10cc284097d1219f",
+          "wer": 0.0279,
+          "cer": 0.0084,
+          "words": 287,
+          "repeatedTrigrams": 0,
+          "windowsVerified": 5
+        }
+      }
+    },
+    {
+      "key": "it_classic",
+      "id": "classic",
+      "language": "it",
+      "name": "Classic",
+      "voice": "it_male",
+      "dspProfile": "classic",
+      "requiresOptionalGplDspForSynthesis": true,
+      "assetFile": "it_classic.m4a",
+      "assetPath": "./src/assets/voice-library/it_classic.m4a",
+      "apiAudioUrl": "/api/v1/voice-library/audio?language=it&narrator=classic",
+      "media": {
+        "durationSeconds": 98.33,
+        "bytes": 773217,
+        "bitRate": 62909,
+        "codec": "aac",
+        "sampleRate": 24000,
+        "channels": 1,
+        "sha256": "4b500631f7ae3b77b6203a3f0de281409b7a51feed5ef83f685ae8e0f759794b"
+      },
+      "verification": {
+        "whisper": {
+          "model": "mlx-community/whisper-large-v3-turbo",
+          "revision": "a4aaeec0636e6fef84abdcbe3544cb2bf7e9f6fb",
+          "wer": 0.0209,
+          "cer": 0.0035,
+          "words": 287,
+          "repeatedTrigrams": 0,
+          "windowsVerified": 5
+        },
+        "qwen3Asr": {
+          "model": "mlx-community/Qwen3-ASR-0.6B-8bit",
+          "revision": "89e96d92ba34aca20b3e29fb10cc284097d1219f",
+          "wer": 0.0314,
+          "cer": 0.0112,
+          "words": 287,
+          "repeatedTrigrams": 0,
+          "windowsVerified": 5
+        }
+      }
+    },
+    {
+      "key": "en_neutral_male",
+      "id": "neutral_male",
+      "language": "en",
+      "name": "Neutral Male",
+      "voice": "neutral_male",
+      "dspProfile": "none",
+      "requiresOptionalGplDspForSynthesis": false,
+      "assetFile": "en_neutral_male.m4a",
+      "assetPath": "./src/assets/voice-library/en_neutral_male.m4a",
+      "apiAudioUrl": "/api/v1/voice-library/audio?language=en&narrator=neutral_male",
+      "media": {
+        "durationSeconds": 103.82,
+        "bytes": 832517,
+        "bitRate": 64150,
+        "codec": "aac",
+        "sampleRate": 24000,
+        "channels": 1,
+        "sha256": "c388439484ea3384b3e8fe5eaca64b4d508c237b2067a1d2660ef94bd52faf9f"
+      },
+      "verification": {
+        "whisper": {
+          "model": "mlx-community/whisper-large-v3-turbo",
+          "revision": "a4aaeec0636e6fef84abdcbe3544cb2bf7e9f6fb",
+          "wer": 0.0094,
+          "cer": 0.0014,
+          "words": 319,
+          "repeatedTrigrams": 0,
+          "windowsVerified": 5
+        },
+        "qwen3Asr": {
+          "model": "mlx-community/Qwen3-ASR-0.6B-8bit",
+          "revision": "89e96d92ba34aca20b3e29fb10cc284097d1219f",
+          "wer": 0.0219,
+          "cer": 0.0076,
+          "words": 319,
+          "repeatedTrigrams": 0,
+          "windowsVerified": 5
+        }
+      }
+    },
+    {
+      "key": "en_neutral_female",
+      "id": "neutral_female",
+      "language": "en",
+      "name": "Neutral Female",
+      "voice": "neutral_female",
+      "dspProfile": "permissive_master",
+      "requiresOptionalGplDspForSynthesis": false,
+      "assetFile": "en_neutral_female.m4a",
+      "assetPath": "./src/assets/voice-library/en_neutral_female.m4a",
+      "apiAudioUrl": "/api/v1/voice-library/audio?language=en&narrator=neutral_female",
+      "media": {
+        "durationSeconds": 126.7,
+        "bytes": 1012923,
+        "bitRate": 63957,
+        "codec": "aac",
+        "sampleRate": 24000,
+        "channels": 1,
+        "sha256": "9e2c66de155380cf8c4d093344a30ab8d0d984050e5345b0e3701c14599112a8"
+      },
+      "verification": {
+        "whisper": {
+          "model": "mlx-community/whisper-large-v3-turbo",
+          "revision": "a4aaeec0636e6fef84abdcbe3544cb2bf7e9f6fb",
+          "wer": 0.0157,
+          "cer": 0.0014,
+          "words": 319,
+          "repeatedTrigrams": 0,
+          "windowsVerified": 5
+        },
+        "qwen3Asr": {
+          "model": "mlx-community/Qwen3-ASR-0.6B-8bit",
+          "revision": "89e96d92ba34aca20b3e29fb10cc284097d1219f",
+          "wer": 0.0157,
+          "cer": 0.0041,
+          "words": 319,
+          "repeatedTrigrams": 0,
+          "windowsVerified": 5
+        }
+      }
+    },
+    {
+      "key": "en_casual_male",
+      "id": "casual_male",
+      "language": "en",
+      "name": "Casual Male",
+      "voice": "casual_male",
+      "dspProfile": "permissive_master",
+      "requiresOptionalGplDspForSynthesis": false,
+      "assetFile": "en_casual_male.m4a",
+      "assetPath": "./src/assets/voice-library/en_casual_male.m4a",
+      "apiAudioUrl": "/api/v1/voice-library/audio?language=en&narrator=casual_male",
+      "media": {
+        "durationSeconds": 103.02,
+        "bytes": 824045,
+        "bitRate": 63991,
+        "codec": "aac",
+        "sampleRate": 24000,
+        "channels": 1,
+        "sha256": "004c2b0254d736a3841b4f7aa11072402252b6b3d4b5e7e6e2895fac75e9260e"
+      },
+      "verification": {
+        "whisper": {
+          "model": "mlx-community/whisper-large-v3-turbo",
+          "revision": "a4aaeec0636e6fef84abdcbe3544cb2bf7e9f6fb",
+          "wer": 0.0094,
+          "cer": 0.0014,
+          "words": 319,
+          "repeatedTrigrams": 0,
+          "windowsVerified": 5
+        },
+        "qwen3Asr": {
+          "model": "mlx-community/Qwen3-ASR-0.6B-8bit",
+          "revision": "89e96d92ba34aca20b3e29fb10cc284097d1219f",
+          "wer": 0.0188,
+          "cer": 0.0055,
+          "words": 319,
+          "repeatedTrigrams": 0,
+          "windowsVerified": 5
+        }
+      }
+    },
+    {
+      "key": "en_casual_female",
+      "id": "casual_female",
+      "language": "en",
+      "name": "Casual Female",
+      "voice": "casual_female",
+      "dspProfile": "permissive_master",
+      "requiresOptionalGplDspForSynthesis": false,
+      "assetFile": "en_casual_female.m4a",
+      "assetPath": "./src/assets/voice-library/en_casual_female.m4a",
+      "apiAudioUrl": "/api/v1/voice-library/audio?language=en&narrator=casual_female",
+      "media": {
+        "durationSeconds": 111.02,
+        "bytes": 886587,
+        "bitRate": 63886,
+        "codec": "aac",
+        "sampleRate": 24000,
+        "channels": 1,
+        "sha256": "1e7ec4b84c31ba838232a724a43ed135ce6167d429d34e87147a22350c14240b"
+      },
+      "verification": {
+        "whisper": {
+          "model": "mlx-community/whisper-large-v3-turbo",
+          "revision": "a4aaeec0636e6fef84abdcbe3544cb2bf7e9f6fb",
+          "wer": 0.0219,
+          "cer": 0.0035,
+          "words": 319,
+          "repeatedTrigrams": 0,
+          "windowsVerified": 5
+        },
+        "qwen3Asr": {
+          "model": "mlx-community/Qwen3-ASR-0.6B-8bit",
+          "revision": "89e96d92ba34aca20b3e29fb10cc284097d1219f",
+          "wer": 0.0219,
+          "cer": 0.0048,
+          "words": 319,
+          "repeatedTrigrams": 0,
+          "windowsVerified": 5
+        }
+      }
+    },
+    {
+      "key": "en_cheerful_female",
+      "id": "cheerful_female",
+      "language": "en",
+      "name": "Cheerful Female",
+      "voice": "cheerful_female",
+      "dspProfile": "permissive_master",
+      "requiresOptionalGplDspForSynthesis": false,
+      "assetFile": "en_cheerful_female.m4a",
+      "assetPath": "./src/assets/voice-library/en_cheerful_female.m4a",
+      "apiAudioUrl": "/api/v1/voice-library/audio?language=en&narrator=cheerful_female",
+      "media": {
+        "durationSeconds": 129.5,
+        "bytes": 1036385,
+        "bitRate": 64023,
+        "codec": "aac",
+        "sampleRate": 24000,
+        "channels": 1,
+        "sha256": "97f0acbe7ced7957adeb7929c3e1a37129021ab513ffe6c6043f89839e88dd38"
+      },
+      "verification": {
+        "whisper": {
+          "model": "mlx-community/whisper-large-v3-turbo",
+          "revision": "a4aaeec0636e6fef84abdcbe3544cb2bf7e9f6fb",
+          "wer": 0.0125,
+          "cer": 0.0035,
+          "words": 319,
+          "repeatedTrigrams": 0,
+          "windowsVerified": 5
+        },
+        "qwen3Asr": {
+          "model": "mlx-community/Qwen3-ASR-0.6B-8bit",
+          "revision": "89e96d92ba34aca20b3e29fb10cc284097d1219f",
+          "wer": 0.0157,
+          "cer": 0.0048,
+          "words": 319,
+          "repeatedTrigrams": 0,
+          "windowsVerified": 5
+        }
+      }
+    }
+  ]
+}

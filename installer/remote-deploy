@@ -1,0 +1,73 @@
+#!/bin/bash
+# Executed on the authenticated remote Mac over SSH. Stdin carries the SHA-256 pinned Studio98-Backend.tgz.
+set -euo pipefail
+umask 077
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+
+expected="${1:-}"
+[[ "$expected" =~ ^[0-9a-f]{64}$ ]] || { echo "Invalid expected SHA-256 digest." >&2; exit 2; }
+
+data="${STUDIO98_HOME:-$HOME/Library/Application Support/Studio98 Public}"
+base="$data/backends"
+mkdir -p "$base"
+
+# Stage and verify incoming archive BEFORE acquiring deploy lock (never re-exec over open stdin).
+temp="$(mktemp -d "$base/.incoming.XXXXXX")"
+cleanup() {
+  rm -rf "$temp"
+}
+trap cleanup EXIT
+
+cat > "$temp/backend.tgz"
+actual="$(shasum -a 256 "$temp/backend.tgz" | awk '{print $1}')"
+if [[ "$actual" != "$expected" ]]; then
+  echo "Remote backend package SHA-256 mismatch (expected $expected, got $actual)." >&2
+  exit 1
+fi
+
+mkdir "$temp/payload"
+tar -xzf "$temp/backend.tgz" -C "$temp/payload"
+test -x "$temp/payload/installer/setup"
+test -x "$temp/payload/installer/studio"
+
+version="1.0.0-beta.1"
+if [[ -f "$temp/payload/VERSION" ]]; then
+  raw_ver="$(tr -d '[:space:]' < "$temp/payload/VERSION")"
+  if [[ "$raw_ver" =~ ^[0-9A-Za-z._-]+$ ]]; then
+    version="$raw_ver"
+  fi
+fi
+
+printf '%s\n' "$expected" > "$temp/payload/.release-sha256"
+printf '%s\n' "$version" > "$temp/payload/.release-version"
+
+target="$base/$version"
+helper="$temp/commit.sh"
+cat > "$helper" <<'EOF'
+#!/bin/bash
+set -euo pipefail
+target="$1"
+payload="$2"
+expected="$3"
+base="$4"
+if [[ -L "$target" ]]; then
+  echo "Refusing to overwrite symlink at $target" >&2
+  exit 1
+fi
+if [[ -d "$target" ]]; then
+  if [[ -f "$target/.release-sha256" && "$(cat "$target/.release-sha256")" == "$expected" ]]; then
+    exit 0
+  fi
+  archived="$base/.replaced-$(basename "$target")-$$"
+  /bin/mv -h "$target" "$archived"
+  /bin/mv -h -n "$payload" "$target"
+  rm -rf "$archived"
+else
+  /bin/mv -h -n "$payload" "$target"
+fi
+EOF
+chmod +x "$helper"
+
+/usr/bin/lockf -kt 30 "$base/.deploy.lock" "$helper" "$target" "$temp/payload" "$expected" "$base"
+[[ ! -L "$target" && -f "$target/.release-sha256" && "$(cat "$target/.release-sha256")" == "$expected" ]]
+printf 'STUDIO98_PATH=%s\n' "$target"

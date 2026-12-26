@@ -1,0 +1,19 @@
+name: Feature Request
+description: Suggest an improvement to audiobook workflows, voices, chapter editing, or accessibility.
+title: "[Feature] "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What workflow or limitation are you trying to solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe how you envision this working within Audiobook Studio 98.
+    validations:
+      required: true

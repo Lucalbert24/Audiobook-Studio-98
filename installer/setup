@@ -1,0 +1,195 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
+cd "$ROOT"
+export STUDIO98_HOME="${STUDIO98_HOME:-$HOME/Library/Application Support/Studio98 Public}"
+export PYTHONNOUSERSITE=1
+export PYTHONDONTWRITEBYTECODE=1
+unset PYTHONHOME PYTHONPATH
+
+action=install
+if [[ "${1:-}" == check || "${1:-}" == verify ]]; then
+  action="$1"
+  shift
+fi
+mode="${1:-}"
+[[ "$mode" == local || "$mode" == remote ]] || {
+  echo "Usage: installer/setup local --accept-licenses [--repair]"
+  echo "       installer/setup check|verify local"
+  exit 2
+}
+
+hardware="$(/usr/sbin/sysctl -n hw.optional.arm64 2>/dev/null || echo 0)"
+macos="$(/usr/bin/sw_vers -productVersion)"
+ram="$(/usr/sbin/sysctl -n hw.memsize)"
+disk_root="$STUDIO98_HOME"
+while [[ ! -d "$disk_root" ]]; do disk_root="$(dirname "$disk_root")"; done
+disk="$(df -Pk "$disk_root" | awk 'END { print $4 }')"
+
+# Remote-only clients need zero local inference packages or micromamba downloads in RC14.
+if [[ "$mode" == remote ]]; then
+  if [[ "$action" == check ]]; then
+    printf '{"macOS":"%s","appleSilicon":%s,"ramBytes":%s,"freeBytes":%s,"requiredBytes":0,"nativeReady":true,"installed":true,"ok":true,"issue":""}\n' \
+      "$macos" "$([[ "$hardware" == 1 ]] && echo true || echo false)" "$ram" "$((disk * 1024))"
+    exit 0
+  fi
+  printf '%s\n' '{"phase":"completed","message":"Remote client controller requires no local inference runtime","progress":1.0}'
+  exit 0
+fi
+
+minimum_ram=8000000000
+minimum_disk=20971520 # 20 GiB in KiB before accounting for existing runtime/models/HF caches
+
+native="$STUDIO98_HOME/runtime/native"
+native_ready=0
+for tool in python ffmpeg ffprobe pdftotext pdftoppm pdftohtml pdfinfo tesseract; do
+  [[ -x "$native/bin/$tool" ]] || break
+  [[ "$tool" != tesseract ]] || native_ready=1
+done
+
+installed=0
+if [[ "$native_ready" == 1 && ( -f "$STUDIO98_HOME/runtime/local.ready" || ( -f "$STUDIO98_HOME/runtime/dependencies.ready" && -f "$STUDIO98_HOME/runtime/models.ready" ) ) ]]; then
+  if [[ -x "$STUDIO98_HOME/runtime/tts/bin/python" && \
+        -x "$STUDIO98_HOME/runtime/whisper/bin/python" && \
+        -x "$STUDIO98_HOME/runtime/peer/bin/python" ]]; then
+    installed=1
+  fi
+fi
+
+if [[ "$installed" == 0 ]]; then
+  occupied=0
+  for component in "$STUDIO98_HOME/runtime" "$STUDIO98_HOME/models"; do
+    if [[ -d "$component" ]]; then
+      usage="$(du -sk "$component" 2>/dev/null | awk 'END { print $1+0 }')"
+      occupied=$((occupied + usage))
+    fi
+  done
+  hf_cache="${HF_HUB_CACHE:-${HF_HOME:-$HOME/.cache/huggingface}/hub}"
+  for repo_dir in \
+    "models--mlx-community--Voxtral-4B-TTS-2603-mlx-6bit" \
+    "models--mlx-community--whisper-large-v3-turbo" \
+    "models--mlx-community--Qwen3-ASR-0.6B-8bit"
+  do
+    if [[ ! -d "$STUDIO98_HOME/models/${repo_dir#models--}" && -d "$hf_cache/$repo_dir" ]]; then
+      usage="$(du -sk "$hf_cache/$repo_dir" 2>/dev/null | awk 'END { print $1+0 }')"
+      occupied=$((occupied + usage))
+    fi
+  done
+  floor=2097152 # 2 GiB safety headroom in KiB
+  if [[ "$occupied" -gt 0 ]]; then
+    if [[ "$minimum_disk" -gt "$occupied" ]]; then
+      minimum_disk=$((minimum_disk - occupied))
+    else
+      minimum_disk="$floor"
+    fi
+    [[ "$minimum_disk" -ge "$floor" ]] || minimum_disk="$floor"
+  fi
+fi
+
+if [[ -n "${STUDIO98_TEST_FAKE_FREE_KIB:-}" ]]; then
+  disk="$STUDIO98_TEST_FAKE_FREE_KIB"
+fi
+
+ok=true
+issue=""
+if [[ "$hardware" != 1 || "${macos%%.*}" -lt 26 ]]; then
+  ok=false
+  issue="Apple Silicon and macOS 26 or newer are required."
+elif [[ "$ram" -lt "$minimum_ram" ]]; then
+  ok=false
+  issue="Local processing requires at least 8 GB of unified memory."
+elif [[ "$installed" == 0 && "$disk" -lt "$minimum_disk" ]]; then
+  ok=false
+  issue="Insufficient free disk space: needs $(( (minimum_disk + 1048575) / 1048576 )) GiB available ($(( disk / 1048576 )) GiB free)."
+fi
+
+if [[ "$action" == check ]]; then
+  printf '{"macOS":"%s","appleSilicon":%s,"ramBytes":%s,"freeBytes":%s,"requiredBytes":%s,"nativeReady":%s,"installed":%s,"ok":%s,"issue":"%s"}\n' \
+    "$macos" "$([[ "$hardware" == 1 ]] && echo true || echo false)" "$ram" "$((disk * 1024))" \
+    "$((minimum_disk * 1024))" "$([[ "$native_ready" == 1 ]] && echo true || echo false)" \
+    "$([[ "$installed" == 1 ]] && echo true || echo false)" "$ok" "$issue"
+  exit 0
+fi
+
+[[ "$ok" == true ]] || {
+  printf '{"phase":"failed","message":"%s"}\n' "$issue"
+  echo "$issue" >&2
+  exit 1
+}
+
+export PYTHONPATH="$ROOT/scripts"
+if [[ "$action" == verify ]]; then
+  [[ "$installed" == 1 ]] || { echo "Studio components are missing. Run Setup to continue." >&2; exit 1; }
+  exec "$native/bin/python" -sB "$ROOT/installer/provision.py" local --verify
+fi
+
+[[ "${2:-}" == --accept-licenses ]] || {
+  echo "Review MODEL-LICENSES.md and THIRD-PARTY-NOTICES.md and pass --accept-licenses." >&2
+  exit 2
+}
+
+mkdir -p "$STUDIO98_HOME"
+if [[ "${4:-}" != --locked ]]; then
+  exec /usr/bin/lockf -kt 0 "$STUDIO98_HOME/installer.lock" "$ROOT/installer/setup" local --accept-licenses "${3:-}" --locked
+fi
+if [[ "${5:-}" != --worker-locked ]]; then
+  worker="$STUDIO98_HOME/jobs/worker"
+  mkdir -p "$worker"
+  if /usr/bin/lockf -kt 0 "$worker/.book.lock" "$ROOT/installer/setup" local --accept-licenses "${3:-}" --locked --worker-locked; then
+    exit 0
+  else
+    code=$?
+    if [[ "$code" == 75 ]]; then
+      echo "Another Studio worker is active. Retry after the current job finishes." >&2
+    fi
+    exit "$code"
+  fi
+fi
+
+export MAMBA_ROOT_PREFIX="$STUDIO98_HOME/runtime/conda"
+export PIP_CONFIG_FILE=/dev/null
+
+if [[ "$native_ready" == 0 ]]; then
+  cache_dir="$STUDIO98_HOME/runtime/.cache"
+  mkdir -p "$cache_dir"
+  mamba_archive="$cache_dir/micromamba-2.5.0-osx-arm64.tar.bz2"
+  tmp="$(mktemp -d)"
+  trap 'rm -rf "$tmp"' EXIT
+  printf '%s\n' '{"phase":"installing","message":"Downloading the native audio and PDF bootstrap"}'
+  mamba_url="${STUDIO98_MAMBA_URL:-https://micro.mamba.pm/api/micromamba/osx-arm64/2.5.0}"
+  if [[ ! -f "$mamba_archive" ]]; then
+    curl -q -fsSL -C - --retry 3 --max-time 180 "$mamba_url" -o "$mamba_archive.part"
+    mv "$mamba_archive.part" "$mamba_archive"
+  fi
+  tar -xjf "$mamba_archive" -C "$tmp" bin/micromamba || {
+    rm -f "$mamba_archive"
+    curl -q -fsSL --retry 3 --max-time 180 "$mamba_url" -o "$mamba_archive"
+    tar -xjf "$mamba_archive" -C "$tmp" bin/micromamba
+  }
+  printf '%s  %s\n' '22953898e3cfd63c680d696a204c7858ce7f10a10c271bda7e6defd63370ee41' "$tmp/bin/micromamba" | shasum -a 256 -c - >/dev/null
+  printf '%s\n' '{"phase":"installing","message":"Installing pinned Python, FFmpeg, Poppler, and Tesseract"}'
+  staging_native="$STUDIO98_HOME/runtime/.native-staging"
+  rm -rf "$staging_native"
+  "$tmp/bin/micromamba" create --no-rc --yes --always-copy --prefix "$staging_native" --file "$ROOT/installer/native.lock" >/dev/null
+  for tool in python ffmpeg ffprobe pdftotext pdftoppm pdftohtml pdfinfo tesseract; do
+    [[ -x "$staging_native/bin/$tool" ]] || { echo "Missing native executable $tool." >&2; exit 1; }
+  done
+  rm -rf "$native"
+  mv "$staging_native" "$native"
+  touch "$native/.studio-ready"
+fi
+
+export PATH="$native/bin:$PATH"
+flag="${3:-}"
+"$native/bin/python" -sB "$ROOT/installer/provision.py" local "$flag"
+
+# Skip qualification only when explicitly requested (e.g., --install-only, --low-memory-4bit, or isolated mock-model test).
+if [[ "$flag" == "--install-only" || "$flag" == "--low-memory-4bit" || "${STUDIO98_SKIP_QUALIFICATION:-0}" == "1" || "${STUDIO98_SKIP_SAMPLE_SYNTHESIS:-0}" == "1" ]]; then
+  exit 0
+fi
+
+# Run guarded qualification + consolidated single-load optional sample generation.
+# Exit code 20 leaves dependencies.ready and models.ready intact so the user can resume or choose Low-Memory 4-bit / Remote Mac.
+exec "$native/bin/python" -sB -m studio98.qualify --auto-provision

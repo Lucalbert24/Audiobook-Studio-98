@@ -1,0 +1,60 @@
+#!/bin/bash
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
+export STUDIO98_HOME="${STUDIO98_HOME:-$HOME/Library/Application Support/Studio98 Public}"
+export PYTHONPATH="$ROOT/scripts"
+export PYTHONNOUSERSITE=1
+export PYTHONDONTWRITEBYTECODE=1
+export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 HF_HUB_DISABLE_TELEMETRY=1
+export HF_HOME="$STUDIO98_HOME/runtime/hf"
+unset PYTHONHOME
+
+native="$STUDIO98_HOME/runtime/native"
+export PATH="$native/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+
+find_controller_python() {
+  local candidate
+  for candidate in \
+    "$ROOT/controller-python/bin/python3.12" \
+    "$ROOT/controller-python/bin/python3" \
+    "$native/bin/python" \
+    "$ROOT/.venv/bin/python" \
+    "$HOME/.local/bin/python3.12" \
+    "/opt/homebrew/bin/python3" \
+    "/Library/Developer/CommandLineTools/usr/bin/python3" \
+    "/Applications/Xcode.app/Contents/Developer/usr/bin/python3"
+  do
+    if [[ -x "$candidate" ]]; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
+subcmd="${1:-}"
+if [[ "$subcmd" == "serve" || "$subcmd" == "provision-4bit" || "$subcmd" == "diagnose-8gb" ]]; then
+  python="$(find_controller_python || true)"
+  if [[ -z "$python" ]]; then
+    echo "No local controller Python runtime found in application bundle." >&2
+    exit 1
+  fi
+  if [[ "$subcmd" == "provision-4bit" ]]; then
+    unset HF_HUB_OFFLINE TRANSFORMERS_OFFLINE
+  fi
+  exec "$python" -sB -m studio98.cli "$@"
+fi
+
+if [[ -f "$STUDIO98_HOME/runtime/local.ready" && -x "$STUDIO98_HOME/runtime/tts/bin/python" ]]; then
+  exec "$STUDIO98_HOME/runtime/tts/bin/python" -sB -m studio98.cli "$@"
+fi
+
+if [[ "$subcmd" == "rpc" ]]; then
+  python="$(find_controller_python || true)"
+  if [[ -n "$python" ]]; then
+    exec "$python" -sB -m studio98.cli "$@"
+  fi
+fi
+
+echo "Local inference runtime is not provisioned yet. Prepare This Mac in Audiobook Studio 98." >&2
+exit 1

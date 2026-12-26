@@ -1,0 +1,46 @@
+name: Bug Report
+description: Report a reproducible installation, localization, SSH host, or audiobook conversion issue.
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: Studio version, macOS version, and Apple Silicon chip / RAM
+      placeholder: "v1.0.0-beta.1, macOS 26, Apple M2 Pro (16 GB) or MacBook Air M1 (8 GB)"
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Processing Host & Quantization Profile
+      options:
+        - This Mac — Default 6-bit (16 GB+ recommended)
+        - This Mac — Experimental 4-bit Low-Memory (8 GB Mac)
+        - Remote Mac over OpenSSH
+        - Pre-setup / Voice Library / Interface Localization
+    validations:
+      required: true
+  - type: dropdown
+    id: locale
+    attributes:
+      label: Interface Language / Audiobook Language
+      options:
+        - English UI / English Audiobook
+        - English UI / Italian Audiobook
+        - Italian UI / Italian Audiobook
+        - Italian UI / English Audiobook
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce, expected behavior, and actual behavior
+      description: Prefer a short synthetic or public-domain text. Redact usernames, personal paths, SSH hostnames/IPs, and copyrighted book content from logs.
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostic error code & technical log excerpt (optional)
+      placeholder: "Paste relevant lines from Technical Logs or Diagnostics (redacted)"

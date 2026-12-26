@@ -1,0 +1,41 @@
+name: Build and test
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  macos:
+    runs-on: macos-26
+    env:
+      STUDIO98_HOME: ${{ runner.temp }}/studio98-ci
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Verify remote client zero-dependency setup check
+        run: ./installer/setup remote --accept-licenses
+      - name: Run Python, UI, and lint verification suites
+        run: |
+          python3 -m venv "$RUNNER_TEMP/test"
+          "$RUNNER_TEMP/test/bin/pip" install numpy soundfile pillow rapidfuzz ruff
+          PYTHONPATH=scripts "$RUNNER_TEMP/test/bin/python" -m ruff check --select E9,F63,F7 scripts tests installer
+          PYTHONPATH=scripts "$RUNNER_TEMP/test/bin/python" -B -m unittest discover -s tests -p "test_*.py"
+          NODE_OPTIONS="--max-old-space-size=1024" node --check ui/src/main.js ui/src/api/backendAdapter.js ui/src/i18n/locales.js ui/src/i18n/index.js
+          NODE_OPTIONS="--max-old-space-size=1024" node --test ui/tests/*.test.mjs
+      - name: Build macOS ARM64 app, run ASan lifecycle tests, and package archives
+        run: |
+          if [[ ! -x "$HOME/.local/share/uv/python/cpython-3.12-macos-aarch64-none/bin/python3.12" ]]; then
+            curl -LsSf https://astral.sh/uv/0.13.16/install.sh | sh
+            "$HOME/.local/bin/uv" python install 3.12
+          fi
+          bash macos/scripts/build-app.sh
+          bash macos/scripts/test-native-lifecycle.sh
+          bash macos/scripts/package-release.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: audiobook-studio-98-beta-macos-arm64
+          path: |
+            dist/*.zip
+            dist/*.command
+            dist/SHA256SUMS
+            dist/release-manifest.json
