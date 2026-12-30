@@ -241,7 +241,11 @@ def generate_recovery(store, ident, directory, manifest):
                         offset = (attempt - 1) * 8192 + part * 257 + 2
                         seed = (config["seed"] + chunk * 65537 + offset) % 2**32
                         span = {**row, "text": text}
-                        spoken = compile_for_narration(text, config.get("language", "it"))["voxtral_input"] or text
+                        if config.get("normalizer_version", "v2") != "v1":
+                            from studio98.normalizer_v2 import compile_for_narration_v2
+                            spoken = compile_for_narration_v2(text, config.get("language", "it"))["voxtral_input"] or text
+                        else:
+                            spoken = compile_for_narration(text, config.get("language", "it"))["voxtral_input"] or text
                         piece = folder / f"part-{part:03}"
                         part_id = digest([identity, start, end, seed])
                         path, receipt = checkpoint(piece, span, part_id)

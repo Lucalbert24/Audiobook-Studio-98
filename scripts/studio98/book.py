@@ -1,6 +1,7 @@
 """Model-independent source, checkpoint and Apple Books operations."""
 from bisect import bisect_right
 from contextlib import contextmanager
+from dataclasses import dataclass
 import fcntl
 import json
 import os
@@ -87,20 +88,30 @@ def make_plan(sections, config, count, chapters=None, preview=None, splitter=Non
                 return rows
             if start != cursor or lexical_projection(raw[start:end]) != spoken:
                 raise ValueError(f"Source coverage failed in chapter {number} at {start}")
-            from studio98.compiler import compile_for_narration
-
             row = {"id": len(rows) + 1, "chapter": number, "title": title, "source": source,
                    "start": start, "end": end, "raw": raw[start:end], "text": spoken,
                    "text_units": length, "boundary": rank}
-            compiled = compile_for_narration(spoken, config.get("language", "it"))
+            use_v2 = config.get("normalizer_version", "v2") != "v1"
+            if use_v2:
+                from studio98.normalizer_v2 import compile_for_narration_v2
+                compiled = compile_for_narration_v2(raw[start:end], config.get("language", "it"))
+                row["normalizer"] = compiled["normalizer"]
+            else:
+                from studio98.compiler import compile_for_narration
+                compiled = compile_for_narration(spoken, config.get("language", "it"))
             if compiled["non_speech"] is not None:
                 row["non_speech"] = compiled["non_speech"]
                 if compiled["voxtral_input"]:
                     row["spoken_text"] = compiled["voxtral_input"]
             else:
                 if compiled["spoken_representation"] != compiled["canonical_text"]:
-                    row["spoken_text"] = compiled["spoken_representation"]
-                    row["normalization"] = compiled["mappings"]
+                    candidate_spoken = compiled["spoken_representation"]
+                    if use_v2 and count(candidate_spoken) > config["max_input"]:
+                        row["normalization_budget_fallback"] = True
+                        row.pop("normalizer", None)
+                    else:
+                        row["spoken_text"] = candidate_spoken
+                        row["normalization"] = compiled["mappings"]
                 if compiled["ambiguities"]:
                     row["ambiguities"] = compiled["ambiguities"]
             rows.append(row)
@@ -281,29 +292,68 @@ def verify_m4b(path, timeline, language, require_cover):
                    check=True)
 
 
-def final_verified(directory, manifest, postprocess_id="none"):
+@dataclass(frozen=True)
+class AssemblyProof:
+    """Immutable proof of exact ordered approved waveform hashes for M4B assembly."""
+
+    job_id: str
+    manifest_id: str
+    narrator_id: str
+    postprocess_id: str
+    phase: str
+    evidence_sha256: str
+    audio_binding_sha256: str
+    ordered_chunks: tuple[tuple[int, str, str], ...]
+
+
+def final_verified(directory, manifest, postprocess_id="none", expected_content_sha=None, expected_binding_sha=None):
     final = directory / "audiobook.m4b"
     receipt = directory / "assembly.json"
     if final.is_file() and receipt.is_file() and (directory / "timestamps.json").is_file():
         record = load_json(receipt)
         if (record.get("job") == manifest["id"] and record.get("postprocess", "none") == (postprocess_id or "none")
+                and (expected_content_sha is None or record.get("contentSha256") == expected_content_sha)
+                and (expected_binding_sha is None or record.get("audioBindingSha256") == expected_binding_sha)
                 and record["sha256"] == sha(final)
                 and record["timestamps_sha256"] == sha(directory / "timestamps.json")):
             return record
     return None
 
 
-def assemble(directory, manifest, postprocess_id="none"):
+def assemble(directory, manifest, postprocess_id="none", content_sha=None, *, proof=None):
+    import hashlib
+    import io
     import numpy as np
     import soundfile as sf
     from studio98.cover import repair_cover
     from studio98.postprocess import POSTPROCESS_CONFIGS
+    from studio98.store import StudioError
 
     postprocess_id = postprocess_id or "none"
-    if record := final_verified(directory, manifest, postprocess_id):
-        return record
-    started = time.monotonic()
     rows = manifest["chunks"]
+    effective_content_sha = content_sha
+    effective_binding_sha = None
+    if proof is not None:
+        if not isinstance(proof, AssemblyProof):
+            raise StudioError("artifact_conflict", "Assembly requires a valid AssemblyProof instance.")
+        if (proof.manifest_id != manifest["id"]
+                or proof.postprocess_id != postprocess_id
+                or len(proof.ordered_chunks) != len(rows)):
+            raise StudioError("artifact_conflict", "AssemblyProof does not match manifest or postprocess preset.")
+        effective_content_sha = proof.evidence_sha256
+        effective_binding_sha = proof.audio_binding_sha256
+        if record := final_verified(
+            directory,
+            manifest,
+            postprocess_id,
+            expected_content_sha=effective_content_sha,
+            expected_binding_sha=effective_binding_sha,
+        ):
+            return record
+    elif content_sha is not None:
+        if record := final_verified(directory, manifest, postprocess_id, expected_content_sha=content_sha):
+            return record
+    started = time.monotonic()
     raw_verified = [checkpoint(directory, row, manifest["id"]) for row in rows]
     if any(record is None for _, record in raw_verified):
         raise ValueError("Assembly requires all configuration-matched WAV checkpoints")
@@ -325,7 +375,20 @@ def assemble(directory, manifest, postprocess_id="none"):
         combined = work / "book.wav"
         with sf.SoundFile(combined, "w", samplerate=RATE, channels=1, subtype="FLOAT", format="RF64") as pcm:
             for index, (row, (wav, record)) in enumerate(zip(rows, verified)):
-                audio, rate = sf.read(wav, dtype="float32")
+                raw_bytes = wav.read_bytes()
+                actual_sha = hashlib.sha256(raw_bytes).hexdigest()
+                if actual_sha != record["sha256"]:
+                    raise StudioError("artifact_conflict", f"Chunk {row['id']} waveform changed during assembly.")
+                if proof is not None:
+                    exp_chunk_id, exp_raw_sha, exp_out_sha = proof.ordered_chunks[index]
+                    raw_rec_sha = raw_verified[index][1]["sha256"]
+                    if row["id"] != exp_chunk_id or raw_rec_sha != exp_raw_sha or actual_sha != exp_out_sha:
+                        raise StudioError(
+                            "artifact_conflict",
+                            f"Chunk {row['id']} waveform differs from approved assembly proof.",
+                        )
+                audio, rate = sf.read(io.BytesIO(raw_bytes), dtype="float32")
+                del raw_bytes
                 if rate != RATE or audio.ndim != 1 or len(audio) != record["samples"]:
                     raise ValueError(f"PCM shape disagrees with checkpoint {row['id']}")
                 if not chapters or row["chapter"] != chapters[-1]["chapter"]:
@@ -374,7 +437,9 @@ def assemble(directory, manifest, postprocess_id="none"):
               "bytes": output.stat().st_size,
               "timestamps_sha256": sha(directory / "timestamps.json"), "audio_s": frame / RATE,
               "chapters": chapters, "assemble_s": before_verify - started, "verify_s": verified_at - before_verify,
-              "gain": gain}
+              "gain": gain,
+              **({"contentSha256": effective_content_sha} if effective_content_sha else {}),
+              **({"audioBindingSha256": effective_binding_sha} if effective_binding_sha else {})}
     atomic_json(directory / "assembly.json", result)
     return result
 

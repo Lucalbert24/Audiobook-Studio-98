@@ -228,7 +228,7 @@ class RC16LowMemory4BitE2ETests(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("--skip-qualify", proc.stdout)
-        self.assertEqual(RELEASE_VERSION, "1.0.0-beta.1")
+        self.assertEqual(RELEASE_VERSION, "1.0.0-beta.3")
         self.assertEqual(PROTOCOL_VERSION, 19)
 
 

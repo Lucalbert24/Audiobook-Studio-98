@@ -50,7 +50,8 @@ def _verify_uv_binary(path: Path) -> bool:
             timeout=10,
             check=False,
         )
-        return proc.returncode == 0 and (proc.stdout or "").strip().startswith("uv ")
+        parts = (proc.stdout or "").strip().split()
+        return proc.returncode == 0 and len(parts) >= 2 and parts[0] == "uv" and parts[1] == UV_VERSION
     except (OSError, subprocess.SubprocessError):
         return False
 

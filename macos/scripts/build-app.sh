@@ -12,8 +12,24 @@ SRC_DIR="$ROOT_DIR/macos/AudiobookStudio98/Sources"
 ICON_SRC="$ROOT_DIR/ui/src/assets/generated/app-icon.png"
 
 RELEASE_VERSION="$(tr -d '[:space:]' < "$ROOT_DIR/VERSION")"
+SHORT_VERSION="1.0.0"
+BUILD_PREFIX="98.19"
+PROTOCOL_VERSION="19"
+ENGINE_ID="voxtral-tts-mlx"
+if command -v python3 >/dev/null 2>&1; then
+  eval "$(PYTHONPATH="$ROOT_DIR/scripts" python3 -c '
+import shlex
+from studio98.version import release_descriptor
+d = release_descriptor()
+print("RELEASE_VERSION=" + shlex.quote(str(d["version"])))
+print("SHORT_VERSION=" + shlex.quote(str(d["shortVersion"])))
+print("BUILD_PREFIX=" + shlex.quote(str(d["buildPrefix"])))
+print("PROTOCOL_VERSION=" + shlex.quote(str(d["protocolVersion"])))
+print("ENGINE_ID=" + shlex.quote(str(d["engine"])))
+' 2>/dev/null || true)"
+fi
 BUILD_STAMP="$(date -u +%Y%m%d%H%M%S)"
-BUILD_ID="98.19.${BUILD_STAMP}"
+BUILD_ID="${BUILD_PREFIX}.${BUILD_STAMP}"
 
 echo "==> Building ${APP_NAME}.app ${RELEASE_VERSION} (build ${BUILD_ID}, ARM64 native Swift/WKWebView)"
 
@@ -38,6 +54,8 @@ cp -R "$ROOT_DIR/ui/src" "$RES_DIR/ui/"
 cat > "$RES_DIR/ui/src/buildInfo.js" <<BUILDJS
 export const FRONTEND_VERSION = '${RELEASE_VERSION}';
 export const FRONTEND_BUILD_ID = '${BUILD_ID}';
+export const PROTOCOL_VERSION = ${PROTOCOL_VERSION};
+export const VOXTRAL_ENGINE_ID = '${ENGINE_ID}';
 BUILDJS
 cp "$ROOT_DIR/VERSION" "$RES_DIR/VERSION"
 mkdir -p "$RES_DIR/scripts/studio98" "$RES_DIR/installer"
@@ -45,10 +63,22 @@ cp "$ROOT_DIR/scripts/studio98/"*.py "$RES_DIR/scripts/studio98/"
 if [ -d "$ROOT_DIR/scripts/studio98/assets" ]; then
   cp -R "$ROOT_DIR/scripts/studio98/assets" "$RES_DIR/scripts/studio98/"
 fi
-cp "$ROOT_DIR/installer/"{setup,studio,remote-deploy,provision.py,sample.py,models.json,models-lowmem.json,native.lock,tts.lock,whisper.lock,peer.lock,voice.in,native-manifest.json,python-manifest.json} "$RES_DIR/installer/"
+cp "$ROOT_DIR/installer/"{activation,setup,studio,remote-deploy,provision.py,sample.py,models.json,models-lowmem.json,whispercpp-coreml.json,native.lock,tts.lock,whisper.lock,peer.lock,voice.in,native-manifest.json,python-manifest.json} "$RES_DIR/installer/"
+WHISPERCPP_BIN_SRC="${STUDIO98_WHISPERCPP_BIN_DIR:-/tmp/studio98-research/exp-b/whisper.cpp/build-coreml-nogpu/bin}"
+if [[ -x "$WHISPERCPP_BIN_SRC/whisper-server" ]]; then
+  mkdir -p "$RES_DIR/whispercpp/bin"
+  cp -a "$WHISPERCPP_BIN_SRC/whisper-server" "$RES_DIR/whispercpp/bin/"
+  cp -a "$WHISPERCPP_BIN_SRC/"libwhisper*.dylib "$RES_DIR/whispercpp/bin/"
+  cp -a "$WHISPERCPP_BIN_SRC/"libggml*.dylib "$RES_DIR/whispercpp/bin/"
+  chmod 755 "$RES_DIR/whispercpp/bin/whisper-server"
+fi
 cp "$ROOT_DIR/"{LICENSE,MODEL-LICENSES.md,THIRD-PARTY-NOTICES.md} "$RES_DIR/"
-chmod +x "$RES_DIR/installer/"{setup,studio,remote-deploy}
-tar -C "$RES_DIR" -czf "$RES_DIR/Studio98-Backend.tgz" VERSION installer scripts LICENSE MODEL-LICENSES.md THIRD-PARTY-NOTICES.md
+chmod +x "$RES_DIR/installer/"{activation,setup,remote-deploy}
+if [[ -d "$RES_DIR/whispercpp" ]]; then
+  tar -C "$RES_DIR" -czf "$RES_DIR/Studio98-Backend.tgz" VERSION installer scripts whispercpp LICENSE MODEL-LICENSES.md THIRD-PARTY-NOTICES.md
+else
+  tar -C "$RES_DIR" -czf "$RES_DIR/Studio98-Backend.tgz" VERSION installer scripts LICENSE MODEL-LICENSES.md THIRD-PARTY-NOTICES.md
+fi
 
 # 4. Bundle stripped, PSF-licensed stdlib-only relocatable CPython 3.12 for zero-dependency controller startup
 STANDALONE_PY="${STUDIO98_STANDALONE_PYTHON:-$HOME/.local/share/uv/python/cpython-3.12-macos-aarch64-none}"
@@ -141,16 +171,44 @@ cat > "$CONTENTS/Info.plist" <<PLIST
 PLIST
 
 FRONTEND_COMMIT="$(git -C "$ROOT_DIR" rev-parse --short HEAD 2>/dev/null || echo 'unknown')"
-BIN_SHA="$(shasum -a 256 "$MACOS_DIR/AudiobookStudio98" | awk '{print $1}')"
 BUILD_TIME="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
 
+# Write inside-bundle metadata prior to signing so codesign seals an immutable resource tree
+# without embedding a stale pre-sign executable hash.
+cat > "$RES_DIR/release-manifest.json" <<JSON
+{
+  "appName": "Audiobook Studio 98",
+  "edition": "Luca Alberti Edition",
+  "version": "${RELEASE_VERSION}",
+  "build": "${BUILD_ID}",
+  "protocolVersion": ${PROTOCOL_VERSION},
+  "engine": "${ENGINE_ID}",
+  "architecture": "arm64",
+  "builtAtUtc": "${BUILD_TIME}",
+  "sourceCommit": "${FRONTEND_COMMIT}",
+  "signing": "ad-hoc",
+  "notarized": false
+}
+JSON
+
+# 6. Sign inner Mach-O binaries first, then sign and strictly verify the .app bundle
+find "$CTRL_PY" -type f \( -name "*.so" -o -name "python3.12" \) -exec codesign --force --sign - {} +
+if [[ -d "$RES_DIR/whispercpp/bin" ]]; then
+  find "$RES_DIR/whispercpp/bin" -type f \( -name "*.dylib" -o -name "whisper-server" \) -exec codesign --force --sign - {} +
+fi
+codesign --force --deep --sign - "$APP_BUNDLE"
+codesign --verify --deep --strict "$APP_BUNDLE"
+
+# 7. Compute binarySha256 on the final signed executable and write dist/release-manifest.json
+BIN_SHA="$(shasum -a 256 "$MACOS_DIR/AudiobookStudio98" | awk '{print $1}')"
 cat > "$DIST_DIR/release-manifest.json" <<JSON
 {
   "appName": "Audiobook Studio 98",
   "edition": "Luca Alberti Edition",
   "version": "${RELEASE_VERSION}",
   "build": "${BUILD_ID}",
-  "protocolVersion": 19,
+  "protocolVersion": ${PROTOCOL_VERSION},
+  "engine": "${ENGINE_ID}",
   "architecture": "arm64",
   "builtAtUtc": "${BUILD_TIME}",
   "sourceCommit": "${FRONTEND_COMMIT}",
@@ -159,12 +217,6 @@ cat > "$DIST_DIR/release-manifest.json" <<JSON
   "notarized": false
 }
 JSON
-cp "$DIST_DIR/release-manifest.json" "$RES_DIR/release-manifest.json"
-
-# 6. Sign inner Mach-O binaries first, then sign and strictly verify the .app bundle
-find "$CTRL_PY" -type f \( -name "*.so" -o -name "python3.12" \) -exec codesign --force --sign - {} +
-codesign --force --deep --sign - "$APP_BUNDLE"
-codesign --verify --deep --strict "$APP_BUNDLE"
 
 echo "==> Built: $APP_BUNDLE"
 echo "==> Manifest: $DIST_DIR/release-manifest.json (${RELEASE_VERSION} / ${BUILD_ID})"

@@ -11,7 +11,7 @@ _VERSION_FILE = ROOT / "VERSION"
 RELEASE_VERSION = (
     _VERSION_FILE.read_text(encoding="utf-8").strip()
     if _VERSION_FILE.is_file()
-    else "1.0.0-beta.1"
+    else "1.0.0-beta.3"
 )
 SHORT_VERSION = "1.0.0"
 BUNDLE_VERSION_PREFIX = "98.19"
@@ -20,6 +20,18 @@ ENGINE_ID = "voxtral-tts-mlx"
 
 LEGACY_REPO_MARKERS = ("Audiobook-Studio-98-Public",)
 _DEV_CHECKOUT_RE = re.compile(r"(?:^|/)(?:Projects|Developer|Repos|git|src)/Audiobook-Studio-98(?:/|$)")
+
+
+def release_descriptor() -> dict:
+    """Single canonical release/protocol descriptor without altering frozen job fingerprints."""
+    return {
+        "version": RELEASE_VERSION,
+        "shortVersion": SHORT_VERSION,
+        "buildPrefix": BUNDLE_VERSION_PREFIX,
+        "buildId": build_identifier(),
+        "protocolVersion": PROTOCOL_VERSION,
+        "engine": ENGINE_ID,
+    }
 
 
 def build_identifier() -> str:

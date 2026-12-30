@@ -81,6 +81,7 @@ export const CATALOG_PRODUCTS = [
     tagline: 'Archive unrepeatable afternoons onto gold-plated optical media.',
     specs: 'Capacity: 74 minutes of nostalgia • Interface: SCSI-2 • Weight: 4.2 kg',
     color: '#7ec4cf',
+    asset: GENERATED_ASSETS.catalogMr2000,
   },
   {
     sku: 'IMC-DF98',
@@ -90,6 +91,7 @@ export const CATALOG_PRODUCTS = [
     tagline: 'Transmit thermal-paper correspondence to offices that closed in 1996.',
     specs: 'Resolution: 200 dpi pastel thermal • Paper: Lavender Roll (included)',
     color: '#b88cc9',
+    asset: GENERATED_ASSETS.catalogDf98,
   },
   {
     sku: 'IMC-OM56',
@@ -99,6 +101,7 @@ export const CATALOG_PRODUCTS = [
     tagline: 'V.90 handshake tuned to resemble distant Pacific tidewater.',
     specs: 'Baud: 56,000 bps (theoretical) • Acoustic Coupler: Pearlescent ABS',
     color: '#4bb3c9',
+    asset: GENERATED_ASSETS.catalogOm56,
   },
   {
     sku: 'IMC-PNP1',
@@ -108,6 +111,7 @@ export const CATALOG_PRODUCTS = [
     tagline: 'Dedicated co-processor for softening harsh fluorescent lighting.',
     specs: 'Clock: 199.8 MHz • Cooling: Whisper-quiet atrium fan',
     color: '#e062a8',
+    asset: GENERATED_ASSETS.catalogPnp1,
   },
   {
     sku: 'IMC-DSCD',
@@ -117,6 +121,7 @@ export const CATALOG_PRODUCTS = [
     tagline: 'Sixty-two minutes of precision-mastered 16-bit quiet.',
     specs: 'Sample Rate: 44.1 kHz • Tracks: 12 distinct varieties of calm',
     color: '#9ad7d9',
+    asset: GENERATED_ASSETS.catalogDscd,
   },
   {
     sku: 'IMC-AS98P',
@@ -126,6 +131,24 @@ export const CATALOG_PRODUCTS = [
     tagline: 'Lossless digital narration for a future that never happened.',
     specs: 'Languages: IT / EN • Output: Verified M4B • Zero Cloud Dependency',
     color: '#66877c',
+    asset: GENERATED_ASSETS.catalogAs98p,
+  },
+];
+
+export const MALL_WINGS = [
+  {
+    id: 'wing-a',
+    label: 'Level B2 — Main Atrium',
+    caption: 'CRYSTAL PLAZA • LEVEL B2 (AFTER HOURS)',
+    subcaption: 'Fountain acoustics active • Locally completed audiobooks displayed in quiet storefronts',
+    asset: GENERATED_ASSETS.mallAtrium,
+  },
+  {
+    id: 'wing-b',
+    label: 'Level B2 — East Promenade',
+    caption: 'CRYSTAL PLAZA • EAST PROMENADE GALLERY',
+    subcaption: 'Late-night skylight reflection • Quiet listening corridor & archival bookstore windows',
+    asset: GENERATED_ASSETS.mallAtriumB,
   },
 ];
 
@@ -223,17 +246,15 @@ function renderProductIllustrationSvg(sku, color) {
 export function renderCatalogHtml() {
   const cards = CATALOG_PRODUCTS.map(
     (p) => `
-    <div class="win98-inset" style="padding:9px;display:flex;flex-direction:column;gap:5px;">
+    <div class="win98-inset" style="padding:9px;display:flex;flex-direction:column;gap:6px;">
       <div style="display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid var(--bevel-mid);padding-bottom:4px;">
         <strong style="font-size:12px;">${p.name}</strong>
         <span style="font-family:var(--font-mono);font-size:10px;color:var(--text-muted);">${p.sku}</span>
       </div>
-      <div style="height:54px;background:linear-gradient(135deg, ${p.color}, var(--bg-surface));border:1px solid var(--bevel-dark);display:flex;align-items:center;justify-content:space-between;padding:0 10px;gap:8px;">
-        <div style="display:flex;align-items:center;gap:8px;min-width:0;">
-          ${renderProductIllustrationSvg(p.sku, p.color)}
-          <span style="font-size:10.5px;font-weight:bold;color:#1b1a26;">${p.jp}</span>
-        </div>
-        <span style="font-family:var(--font-mono);font-size:10px;background:rgba(255,255,255,0.9);padding:2px 6px;color:#1b1a26;border:1px solid #231e33;white-space:nowrap;">${p.price}</span>
+      <div style="position:relative;border:1px solid var(--bevel-dark);background:#1b1a26;overflow:hidden;">
+        <img src="${p.asset}" alt="${p.name}" style="width:100%;height:142px;object-fit:cover;display:block;" />
+        <div style="position:absolute;left:6px;bottom:6px;background:rgba(20,18,34,0.84);color:#f2eff9;padding:2px 6px;font-size:10px;border:1px solid rgba(255,255,255,0.22);">${p.jp}</div>
+        <span style="position:absolute;right:6px;bottom:6px;font-family:var(--font-mono);font-size:10px;background:rgba(255,255,255,0.92);padding:2px 6px;color:#1b1a26;border:1px solid #231e33;white-space:nowrap;">${p.price}</span>
       </div>
       <div style="font-size:11.5px;">${p.tagline}</div>
       <div style="font-family:var(--font-mono);font-size:10px;color:var(--text-muted);">${p.specs}</div>
@@ -242,7 +263,7 @@ export function renderCatalogHtml() {
 
   return `
     <div class="photo-header-strip win98-inset" style="margin-bottom:9px;">
-      <img src="${GENERATED_ASSETS.aboutStudio}" alt="Imaginary Multimedia Corporation 1998 Flagship Reference Deck" style="width:100%;height:104px;object-fit:cover;display:block;" />
+      <img src="${GENERATED_ASSETS.catalogHeader}" alt="Imaginary Multimedia Corporation 1998 Autumn Hardware Catalog" style="width:100%;height:132px;object-fit:cover;display:block;" />
       <div class="photo-header-caption">
         <strong>IMAGINARY MULTIMEDIA CORPORATION — AUTUMN 1998 HARDWARE CATALOG</strong>
         <span style="font-size:10px;opacity:0.9;">Curated by Luca Alberti • Fictional / Offline</span>
@@ -255,7 +276,8 @@ export function renderCatalogHtml() {
 }
 
 /** Secret 1 — The Abandoned Mall (35mm Architectural Atrium + Local Book Storefronts) */
-export function renderAbandonedMallHtml(library) {
+export function renderAbandonedMallHtml(library, wingId = 'wing-a') {
+  const activeWing = MALL_WINGS.find((w) => w.id === wingId) || MALL_WINGS[0];
   const shops = [
     { name: 'ATRIUM BOOKS & LASERDISC', unit: 'UNIT 204', awning: '#5e8277', note: 'Escalator temporarily paused since 1999.' },
     { name: 'PACIFIC AUDIO GALLERY', unit: 'UNIT 208', awning: '#8d5f82', note: 'Complimentary listening booths inside.' },
@@ -283,13 +305,21 @@ export function renderAbandonedMallHtml(library) {
       </div>`;
   }).join('');
 
+  const wingTabs = MALL_WINGS.map(
+    (w) => `<button type="button" class="win98-btn sm mall-wing-btn ${w.id === activeWing.id ? 'primary' : ''}" data-wing-id="${w.id}">${w.label}</button>`
+  ).join('');
+
   return `
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:7px;flex-wrap:wrap;">
+      <span style="font-family:var(--font-mono);font-size:10.5px;color:var(--text-muted);">CORRIDOR CAMERA:</span>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;">${wingTabs}</div>
+    </div>
     <div class="photo-header-strip win98-inset" style="margin-bottom:9px;">
-      <img src="${GENERATED_ASSETS.mallAtrium}" alt="Crystal Plaza Level B2 empty 1998 mall atrium with fountain and glowing bookstore" style="width:100%;height:178px;object-fit:cover;display:block;" />
+      <img src="${activeWing.asset}" alt="${activeWing.caption}" style="width:100%;height:210px;object-fit:cover;display:block;" />
       <div class="photo-header-caption">
         <div>
-          <strong style="letter-spacing:1px;">CRYSTAL PLAZA • LEVEL B2 (AFTER HOURS)</strong>
-          <div style="font-size:10px;opacity:0.92;">Fountain acoustics active • Locally completed audiobooks displayed in quiet storefronts</div>
+          <strong style="letter-spacing:1px;">${activeWing.caption}</strong>
+          <div style="font-size:10px;opacity:0.92;">${activeWing.subcaption}</div>
         </div>
         <span style="font-family:var(--font-mono);font-size:10px;opacity:0.9;">35MM ARCHIVE • 1998</span>
       </div>

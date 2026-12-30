@@ -29,19 +29,43 @@ mkdir "$temp/payload"
 tar -xzf "$temp/backend.tgz" -C "$temp/payload"
 test -x "$temp/payload/installer/setup"
 test -x "$temp/payload/installer/studio"
+test -x "$temp/payload/installer/activation"
 
-version="1.0.0-beta.1"
-if [[ -f "$temp/payload/VERSION" ]]; then
-  raw_ver="$(tr -d '[:space:]' < "$temp/payload/VERSION")"
-  if [[ "$raw_ver" =~ ^[0-9A-Za-z._-]+$ ]]; then
-    version="$raw_ver"
-  fi
+if [[ ! -f "$temp/payload/VERSION" ]]; then
+  echo "Remote backend archive is missing VERSION." >&2
+  exit 1
+fi
+version="$(tr -d '[:space:]' < "$temp/payload/VERSION")"
+if [[ ! "$version" =~ ^[0-9A-Za-z._-]+$ ]]; then
+  echo "Remote backend archive has invalid VERSION." >&2
+  exit 1
 fi
 
 printf '%s\n' "$expected" > "$temp/payload/.release-sha256"
 printf '%s\n' "$version" > "$temp/payload/.release-version"
 
+# Install stable recovery helper outside any swapped candidate directory.
+act_helper_dir="$data/activation/helper"
+mkdir -p "$act_helper_dir"
+chmod 700 "$data/activation" "$act_helper_dir" 2>/dev/null || true
+cp -p "$temp/payload/installer/activation" "$act_helper_dir/activation.tmp.$$"
+chmod 700 "$act_helper_dir/activation.tmp.$$"
+mv -f "$act_helper_dir/activation.tmp.$$" "$act_helper_dir/activation"
+
 target="$base/$version"
+tx_id="${STUDIO98_TX_ID:-}"
+if [[ -n "$tx_id" ]]; then
+  [[ "$tx_id" =~ ^[0-9a-f]{32}$ ]] || { echo "Invalid STUDIO98_TX_ID." >&2; exit 2; }
+  staged_dir="$data/activation/staged/$tx_id"
+  mkdir -p "$data/activation/staged"
+  chmod 700 "$data/activation/staged" 2>/dev/null || true
+  rm -rf "$staged_dir"
+  /bin/mv -h "$temp/payload" "$staged_dir"
+  [[ ! -L "$staged_dir" && -f "$staged_dir/.release-sha256" && "$(cat "$staged_dir/.release-sha256")" == "$expected" ]]
+  printf 'STUDIO98_PATH=%s\n' "$staged_dir"
+  exit 0
+fi
+
 helper="$temp/commit.sh"
 cat > "$helper" <<'EOF'
 #!/bin/bash
@@ -60,8 +84,16 @@ if [[ -d "$target" ]]; then
   fi
   archived="$base/.replaced-$(basename "$target")-$$"
   /bin/mv -h "$target" "$archived"
-  /bin/mv -h -n "$payload" "$target"
-  rm -rf "$archived"
+  if ! /bin/mv -h -n "$payload" "$target"; then
+    /bin/mv -h "$archived" "$target"
+    exit 1
+  fi
+  if [[ -L "$target" || ! -f "$target/.release-sha256" || "$(cat "$target/.release-sha256")" != "$expected" ]]; then
+    /bin/mv -h "$target" "$base/.failed-$(basename "$target")-$$" || true
+    /bin/mv -h "$archived" "$target"
+    echo "Deployed payload verification failed; restored previous backend." >&2
+    exit 1
+  fi
 else
   /bin/mv -h -n "$payload" "$target"
 fi

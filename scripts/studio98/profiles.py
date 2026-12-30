@@ -31,6 +31,9 @@ def profile(language, voice=None, *, low_memory=False, quantization="6bit"):
         "paragraph_ms": 190,
         "max_tokens": 2048 if is_4bit else 4096,
     }
+    if not is_4bit:
+        settings["whisper_backend"] = "whispercpp_coreml"
+        settings["allow_backend_fallback"] = True
     if use_low_mem:
         settings["low_memory"] = True
     if is_4bit:

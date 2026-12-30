@@ -82,13 +82,15 @@ class RC14ConsolidationTests(unittest.TestCase):
 
     def test_single_authoritative_version_across_all_components(self):
         version_file = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
-        self.assertEqual(version_file, "1.0.0-beta.1")
+        self.assertEqual(version_file, "1.0.0-beta.3")
         self.assertEqual(RELEASE_VERSION, version_file)
         self.assertEqual(profiles.BACKEND_VERSION, version_file)
 
+        build_info_js = (ROOT / "ui/src/buildInfo.js").read_text(encoding="utf-8")
+        self.assertIn(f"export const FRONTEND_VERSION = '{version_file}';", build_info_js)
+        self.assertIn(f"export const PROTOCOL_VERSION = {PROTOCOL_VERSION};", build_info_js)
         adapter_js = (ROOT / "ui/src/api/backendAdapter.js").read_text(encoding="utf-8")
-        self.assertIn(f"export const RELEASE_VERSION = '{version_file}';", adapter_js)
-        self.assertIn(f"export const PROTOCOL_VERSION = {PROTOCOL_VERSION};", adapter_js)
+        self.assertIn("FRONTEND_VERSION as RELEASE_VERSION", adapter_js)
 
         # Compatibility gate rejects legacy repo, dev repo, and RC13 backend
         self.assertFalse(evaluate_backend_compatibility(

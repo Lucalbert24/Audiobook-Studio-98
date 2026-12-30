@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 import re
+import tempfile
 import unicodedata
 
 
@@ -17,13 +18,21 @@ def tokens(text):
 
 
 def atomic_json(path, value):
-    pending = path.with_suffix(path.suffix + ".tmp")
-    with pending.open("w", encoding="utf-8") as file:
-        json.dump(value, file, ensure_ascii=False, sort_keys=True, allow_nan=False)
-        file.write("\n")
-        file.flush()
-        os.fsync(file.fileno())
-    pending.replace(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as file:
+            json.dump(value, file, ensure_ascii=False, sort_keys=True, allow_nan=False)
+            file.write("\n")
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 def load_json(path):
@@ -33,6 +42,37 @@ def load_json(path):
 def sha(path):
     with path.open("rb") as file:
         return hashlib.file_digest(file, "sha256").hexdigest()
+
+
+def redact_diagnostic(value, max_len=320):
+    """Strip auth tokens, URL fragments, and private home paths from displayable diagnostics."""
+    if value is None:
+        return ""
+    text = str(value)
+    text = re.sub(r"(https?://[^\s#\"'<>]+)#[^\s\"'<>]+", r"\1#[redacted]", text)
+    text = re.sub(
+        r"(?i)(authorization)\s*[:=]\s*(?:bearer|basic|token)\s+[^\s,;\"']+",
+        r"\1=[redacted]",
+        text,
+    )
+    text = re.sub(
+        r"(?i)\b(bearer)\s+[^\s,;\"']+",
+        r"\1 [redacted]",
+        text,
+    )
+    text = re.sub(
+        r"(?i)(token|authorization|bearer|password|secret)\s*[:=]\s*[^\s,;\"']+",
+        r"\1=[redacted]",
+        text,
+    )
+    home = os.path.expanduser("~")
+    if home and home != "~":
+        text = text.replace(home, "~")
+    text = re.sub(r"/Users/[^/\s\"']+", "~", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    if len(text) > max_len:
+        text = text[: max_len - 1] + "…"
+    return text
 
 
 def lexical_projection(text):

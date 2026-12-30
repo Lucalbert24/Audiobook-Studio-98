@@ -62,7 +62,7 @@ class RC15LowMemoryQualificationTests(unittest.TestCase):
         return manifest
 
     def test_01_provisioning_order_and_rc15_version_compatibility(self):
-        self.assertEqual(RELEASE_VERSION, "1.0.0-beta.1")
+        self.assertEqual(RELEASE_VERSION, "1.0.0-beta.3")
         self.assertEqual(PROTOCOL_VERSION, 19)
         rc15 = evaluate_backend_compatibility(
             "1.0.0-rc15",

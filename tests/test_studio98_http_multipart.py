@@ -54,6 +54,10 @@ class RealHttpMultipartTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
         self.store = store_mod.Store(self.root / "data")
+        ready = {"ready": True, "state": "ready", "conversionEnabled": True, "selectedQuantization": "6bit", "lowMemoryProfile": False, "dependenciesReady": True, "selectedWeightsReady": True, "missingComponents": []}
+        p = mock.patch("studio98.provisioning.assess_host_readiness", return_value=ready)
+        p.start()
+        self.addCleanup(p.stop)
         self.epub_bytes = build_minimal_epub(self.root / "lezioni.epub")
         ui = self.root / "ui"
         ui.mkdir(parents=True, exist_ok=True)

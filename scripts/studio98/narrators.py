@@ -193,8 +193,11 @@ def install_voice_dsp(python_exe: Path | None = None, *, accept_licenses: bool =
         check=False,
     )
     if proc.returncode != 0:
-        tail = (proc.stderr or proc.stdout or "").strip()[-1200:]
-        raise RuntimeError(f"Optional Voice DSP installation failed: {tail or f'exit {proc.returncode}'}")
+        from studio98.text import redact_diagnostic
+        raw_tail = (proc.stderr or proc.stdout or "").strip()[-400:]
+        safe_tail = redact_diagnostic(raw_tail, max_len=200)
+        suffix = f": {safe_tail}" if safe_tail else ""
+        raise RuntimeError(f"Optional Voice DSP installation failed (exit {proc.returncode}){suffix}")
 
     after_versions = _snapshot_versions(target_py)
     changed = {

@@ -8,10 +8,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from pathlib import Path
 import re
 import tempfile
-from threading import Event, Lock, Thread
+from threading import Event, Lock, RLock, Thread
 import time
 
 from studio98.cli import dispatch, filename, open_book_artifact, wire_reply
@@ -34,8 +35,8 @@ from studio98.provisioning import (
     resolve_ssh_endpoint,
 )
 from studio98.runtime import HOME, ROOT, hardware_capabilities
-from studio98.store import ID, Store, StudioError
-from studio98.text import atomic_json, load_json, sha
+from studio98.store import ID, Store, StudioError, valid_artifact
+from studio98.text import atomic_json, load_json, redact_diagnostic, sha
 from studio98.transport import (
     LocalSubprocessTransport,
     LocalTransport,
@@ -94,38 +95,136 @@ class Broker:
         return self.registry
 
     def _load_job_hosts(self):
+        loaded = {}
+        index = self._host_index()
+        legacy_scalars = getattr(self, "_legacy_scalar_jobs", None)
+        if legacy_scalars is None:
+            legacy_scalars = set()
+            self._legacy_scalar_jobs = legacy_scalars
         if self.job_hosts_file.is_file():
             try:
                 data = json.loads(self.job_hosts_file.read_text(encoding="utf-8"))
                 if isinstance(data, dict):
-                    return {str(k): str(v) for k, v in data.items()}
+                    for k, v in data.items():
+                        key = str(k)
+                        if isinstance(v, list):
+                            owners = sorted({str(item) for item in v if isinstance(item, str) and item})
+                        elif isinstance(v, str) and v:
+                            owners = [v]
+                            legacy_scalars.add(key)
+                        else:
+                            continue
+                        if owners:
+                            loaded[key] = owners[0]
+                            index.setdefault(key, set()).update(owners)
             except (OSError, ValueError):
                 pass
-        return {}
+        return loaded
+
+    def _host_index(self):
+        index = getattr(self, "_job_host_index", None)
+        if index is None:
+            index = {}
+            self._job_host_index = index
+        return index
+
+    def _registry_guard(self):
+        lock = getattr(self, "_registry_lock", None)
+        if lock is None:
+            lock = RLock()
+            self._registry_lock = lock
+        return lock
+
+    def _persist_job_hosts(self):
+        index = self._host_index()
+        payload = {}
+        for ident, owners in index.items():
+            clean = sorted(h for h in owners if isinstance(h, str) and h)
+            if clean:
+                payload[ident] = clean
+        for ident, owner in self.job_hosts.items():
+            if ident not in payload and isinstance(owner, str) and owner:
+                payload[ident] = [owner]
+        atomic_json(self.job_hosts_file, payload)
 
     def _bind_job_host(self, ident, host_id):
-        if isinstance(ident, str) and ID.fullmatch(ident) and self.job_hosts.get(ident) != host_id:
-            self.job_hosts[ident] = host_id
-            atomic_json(self.job_hosts_file, self.job_hosts)
+        if not (isinstance(ident, str) and ID.fullmatch(ident) and isinstance(host_id, str) and host_id):
+            return
+        with self._registry_guard():
+            index = self._host_index()
+            known = index.setdefault(ident, set())
+            added = host_id not in known
+            known.add(host_id)
+            current = self.job_hosts.get(ident)
+            if not current or current not in getattr(self, "transports", {}):
+                self.job_hosts[ident] = host_id
+            if added or current != self.job_hosts.get(ident):
+                self._persist_job_hosts()
 
     def _transport_for_id(self, host_id):
         if host_id in self.transports:
             return host_id, self.transports[host_id]
-        if len(self.transports) == 1:
-            only_id = next(iter(self.transports))
-            return only_id, self.transports[only_id]
         raise RemoteError("host_unavailable", f"Processing host '{host_id}' is not configured.")
 
-    def _host_for_job(self, ident):
-        if ident in self.job_hosts and self.job_hosts[ident] in self.transports:
-            return self.job_hosts[ident]
+    def _host_for_job(self, ident, host_id=None, *, mutating=False):
+        if host_id is not None:
+            self._transport_for_id(host_id)
+            return host_id
+        known_live = sorted(
+            hid for hid in self._host_index().get(ident, set())
+            if hid in self.transports
+        )
+        if len(known_live) > 1:
+            raise RemoteError(
+                "ambiguous_job_host",
+                f"Job '{ident[:12]}' exists on multiple hosts ({', '.join(known_live)}); specify hostId explicitly.",
+            )
+        legacy_scalars = getattr(self, "_legacy_scalar_jobs", set())
+        # Unscoped mutations across multiple configured hosts ALWAYS require fresh unambiguous
+        # live discovery across every configured host; cached hints never grant permanent authority.
+        needs_live_probe = (
+            (mutating and len(self.transports) > 1)
+            or not known_live
+            or (ident in legacy_scalars and len(self.transports) > 1)
+        )
+        if not needs_live_probe and len(known_live) == 1:
+            return known_live[0]
+        matches = []
+        unavailable = []
         for hid, tr in self.transports.items():
             try:
                 tr.rpc({"op": "get", "jobId": ident})
-                self._bind_job_host(ident, hid)
-                return hid
+                matches.append(hid)
+            except RemoteError as err:
+                if err.code == "not_found":
+                    continue
+                unavailable.append(hid)
             except (OSError, TransportError):
-                continue
+                unavailable.append(hid)
+        if len(matches) > 1:
+            for hid in matches:
+                self._bind_job_host(ident, hid)
+            raise RemoteError(
+                "ambiguous_job_host",
+                f"Job '{ident[:12]}' exists on multiple hosts ({', '.join(sorted(matches))}); specify hostId explicitly.",
+            )
+        if mutating and unavailable and len(self.transports) > 1:
+            raise RemoteError(
+                "ambiguous_job_host",
+                f"Cannot safely resolve unscoped owner for '{ident[:12]}' while hosts ({', '.join(sorted(unavailable))}) are unreachable; specify hostId explicitly.",
+            )
+        if len(matches) == 1:
+            self._bind_job_host(ident, matches[0])
+            if not unavailable and ident in legacy_scalars:
+                with self._registry_guard():
+                    legacy_scalars.discard(ident)
+            return matches[0]
+        if mutating and len(self.transports) > 1:
+            raise RemoteError("not_found", f"Job '{ident[:12]}' was not found on any configured host.")
+        if len(known_live) == 1:
+            return known_live[0]
+        if ident in self.job_hosts and self.job_hosts[ident] in self.transports:
+            return self.job_hosts[ident]
         selected = self.registry.get("selectedHostId", "local")
         return selected if selected in self.transports else next(iter(self.transports))
 
@@ -148,23 +247,104 @@ class Broker:
             raise RemoteError("not_found", "Unknown job.")
         return self.cache / ident
 
-    def receipt(self, job):
-        stored = self.local(job["jobId"]) / "delivery.json"
-        if not stored.is_file():
+    def _delivery_lock(self, host_id, ident):
+        with self._registry_guard():
+            locks = getattr(self, "_pair_locks", None)
+            if locks is None:
+                locks = {}
+                self._pair_locks = locks
+            key = (str(host_id or "local"), str(ident))
+            lock = locks.get(key)
+            if lock is None:
+                lock = Lock()
+                locks[key] = lock
+            return lock
+
+    @staticmethod
+    def _valid_verified_at(value):
+        return type(value) in {int, float} and math.isfinite(value) and 0 < value <= time.time() + 300
+
+    def _receipt_file(self, ident, host_id=None):
+        base = self.local(ident)
+        if host_id and host_id != "local":
+            digest = hashlib.sha256(str(host_id).encode("utf-8")).hexdigest()
+            return base / f"delivery-h-{digest}.json"
+        return base / "delivery.json"
+
+    def _legacy_sanitized_receipt_file(self, ident, host_id):
+        if not host_id or host_id == "local":
             return None
-        result = load_json(stored)
-        path = self.desktop / result["filename"]
-        if path.is_symlink() or not path.is_file() or result["sha256"] != job.get("artifact", {}).get("sha256"):
+        safe = re.sub(r"[^a-zA-Z0-9._-]+", "_", str(host_id)).strip("_") or "remote"
+        return self.local(ident) / f"delivery-{safe}.json"
+
+    def receipt(self, job, host_id=None):
+        ident = job["jobId"]
+        artifact = job.get("artifact")
+        primary = self._receipt_file(ident, host_id)
+        candidates = [primary]
+        old_sanitized = self._legacy_sanitized_receipt_file(ident, host_id)
+        if old_sanitized is not None and old_sanitized != primary:
+            candidates.append(old_sanitized)
+        legacy = self.local(ident) / "delivery.json"
+        if legacy not in candidates:
+            known = sorted(h for h in self._host_index().get(ident, set()) if h in self.transports)
+            if not host_id or (len(known) <= 1 and (not known or known[0] == host_id)):
+                candidates.append(legacy)
+        stored = next((path for path in candidates if path.is_file()), None)
+        if stored is None:
+            return None
+        try:
+            result = load_json(stored)
+            if not isinstance(result, dict):
+                raise ValueError("Invalid delivery receipt.")
+            name = result.get("filename")
+            ident_info = result.get("fileIdentity")
+            receipt_host = result.get("hostId")
+            if host_id and receipt_host and receipt_host != host_id:
+                return None
+            if host_id and host_id != "local" and stored in {legacy, old_sanitized} and not receipt_host:
+                known = sorted(h for h in self._host_index().get(ident, set()) if h in self.transports)
+                if len(known) > 1 or stored == old_sanitized:
+                    return None
+            if (
+                not isinstance(name, str)
+                or not name
+                or name in {".", ".."}
+                or "/" in name
+                or "\\" in name
+                or not isinstance(ident_info, list)
+                or len(ident_info) != 4
+                or not all(type(v) is int for v in ident_info)
+            ):
+                raise ValueError("Invalid delivery receipt schema.")
+        except (OSError, ValueError, TypeError):
+            try:
+                stored.replace(stored.with_suffix(".corrupt"))
+            except OSError:
+                pass
+            return None
+        if not valid_artifact(artifact):
+            return None
+        path = self.desktop / name
+        if path.is_symlink() or not path.is_file() or result.get("sha256") != artifact["sha256"]:
             return None
         stat = path.stat()
-        if [stat.st_dev, stat.st_ino, stat.st_size, stat.st_ctime_ns] != result["fileIdentity"]:
-            if stat.st_size != job["artifact"]["size"] or sha(path) != result["sha256"]:
+        if [stat.st_dev, stat.st_ino, stat.st_size, stat.st_ctime_ns] != ident_info:
+            if stat.st_size != artifact["size"] or sha(path) != result["sha256"]:
                 return None
             return None
         return {**result, "path": str(path), "verified": True}
 
     def public(self, job, host_id=None):
-        hid = host_id or self.job_hosts.get(job.get("jobId")) or self.registry.get("selectedHostId", "local")
+        ident = job.get("jobId")
+        hid = host_id
+        if not hid and ident:
+            known = sorted(h for h in self._host_index().get(ident, set()) if h in self.transports)
+            if len(known) == 1:
+                hid = known[0]
+            else:
+                hid = self.job_hosts.get(ident)
+        hid = hid or self.registry.get("selectedHostId", "local")
         tr = self.transports.get(hid)
         is_remote = isinstance(tr, SSHTransport) or str(hid).startswith("remote:")
         job = {
@@ -174,27 +354,38 @@ class Broker:
             "executionMode": "remote" if is_remote else "local",
         }
         if profile := job.get("profile"):
-            job = {**job, "profileId": profile["id"]}
+            if isinstance(profile, dict) and "id" in profile:
+                job = {**job, "profileId": profile["id"]}
         if chapters := job.get("chapters"):
             job = {**job, "analysis": {"chapterCount": chapters}}
-        if artifact := job.get("artifact"):
+        artifact = job.get("artifact")
+        if isinstance(artifact, dict) and type(artifact.get("size")) is int:
             job = {**job, "artifact": {**artifact, "sizeBytes": artifact["size"]}}
         if job.get("status") not in {"remote_ready", "completed_verified"}:
             return job
-        local = self.receipt(job)
-        if not local or job["status"] != "completed_verified":
-            metrics = self.transfer.get(job["jobId"])
-            return {**job, "status": "remote_ready", "deliveryError": self.errors.get(job["jobId"]),
+        pair = (hid, ident)
+        local = self.receipt(job, host_id=hid)
+        delivered_sha = job.get("deliveredSha256")
+        ack_ok = (
+            job["status"] == "completed_verified"
+            and local is not None
+            and valid_artifact(artifact)
+            and (delivered_sha is None or delivered_sha == local["sha256"])
+        )
+        if not ack_ok:
+            metrics = self.transfer.get(pair) or self.transfer.get(ident)
+            err = self.errors.get(pair) or self.errors.get(ident)
+            return {**job, "status": "remote_ready", "deliveryError": err,
                     **({"progress": metrics} if metrics else {})}
-        artifact = job["artifact"]
-        profile = job["profile"]
-        delivery = {**local, "outputPath": local["path"], "completedAt": job["completedAt"],
-                    "sizeBytes": artifact["size"], "durationSeconds": artifact["durationSeconds"]}
+        profile = job.get("profile") or {}
+        delivery = {**local, "outputPath": local["path"], "completedAt": job.get("completedAt"),
+                    "sizeBytes": artifact["size"], "durationSeconds": artifact.get("durationSeconds", 0)}
         return {**job, "delivery": delivery, "result": {
-            "id": job["jobId"], "title": job["title"], "author": job["author"], "language": job["language"],
-            "engine": profile["engine"], "profile": profile["name"], "chapters": artifact["chapters"],
-            "durationSeconds": artifact["durationSeconds"], "completedAt": job["completedAt"],
-            "outputPath": local["path"], "sha256": local["sha256"], "verified": True}}
+            "id": job["jobId"], "hostId": hid, "title": job.get("title", ""), "author": job.get("author", ""),
+            "language": job.get("language", "it"), "engine": profile.get("engine", ""), "profile": profile.get("name", ""),
+            "chapters": artifact.get("chapters", 0), "durationSeconds": artifact.get("durationSeconds", 0),
+            "completedAt": job.get("completedAt"), "outputPath": local["path"],
+            "sha256": local["sha256"], "verified": True}}
 
     def _probe_local_host(self, hid: str, tr) -> dict:
         op = self.provisioner.get_operation(hid)
@@ -207,10 +398,12 @@ class Broker:
             qual_info = inspection["qualification"]
             hw_info = inspection["hardware"]
             stages_info = inspection.get("stages") or {}
-            deps_ready = bool(summary.get("dependenciesReady"))
+            from studio98.provisioning import assess_host_readiness
+            readiness = inspection.get("readiness") or assess_host_readiness(inspection)
+            deps_ready = bool(readiness.get("dependenciesReady"))
             models_ready = bool(summary.get("modelsReady"))
-            runtime_ready = bool(summary.get("allComponentsReady"))
-            conversion_enabled = bool(summary.get("conversionEnabled"))
+            runtime_ready = bool(summary.get("allComponentsReady")) and bool(readiness.get("selectedWeightsReady"))
+            conversion_enabled = bool(readiness.get("conversionEnabled"))
         else:
             runtime_ready = bool(hw.get("localRuntimeReady"))
             deps_ready = bool(hw.get("dependenciesReady", runtime_ready))
@@ -256,7 +449,7 @@ class Broker:
         diagnostics = {
             "hostId": hid,
             "type": "local",
-            "studioHome": str(self.home),
+            "studioHome": redact_diagnostic(str(self.home)),
             "controllerVersion": RELEASE_VERSION,
             "buildId": build_identifier(),
             "hardware": hw_info,
@@ -621,6 +814,32 @@ class Broker:
                         "hardware": insp.get("hardware"), **lifecycle,
                     }
 
+            readiness = answer.get("readiness") if isinstance(answer.get("readiness"), dict) else None
+            if answer.get("ready") is not True or (readiness is not None and readiness.get("ready") is not True):
+                non_ready_state = (readiness or {}).get("state") or "installation_required"
+                explanation = "Remote Mac is reachable over SSH, but its Voxtral runtime or models need installation or qualification."
+                lifecycle = build_host_lifecycle(
+                    non_ready_state,
+                    explanation=explanation,
+                    action="provision_remote",
+                    action_label="Install Remote Runtime",
+                    can_retry=True,
+                    diagnostics={**diagnostics, "remoteVersion": answer.get("version"), "readiness": readiness},
+                    inspection=cached_insp,
+                )
+                return {
+                    "id": hid, "type": "remote", "label": self._host_label(hid),
+                    "sshHost": ssh_host, "remoteRepo": backend_path, "backendPath": backend_path,
+                    "connected": True, "compatible": True, "legacyBackend": False,
+                    "compatibilityError": None, "viable": False, "reason": explanation,
+                    "version": answer.get("version"), "capabilities": caps,
+                    **({"selectedQuantization": readiness.get("selectedQuantization"),
+                        "quantizationTier": readiness.get("selectedQuantization")} if readiness and readiness.get("selectedQuantization") else {}),
+                    "hardware": cached_insp.get("hardware") if cached_insp else None, **lifecycle,
+                }
+
+            remote_quant = (readiness or {}).get("selectedQuantization") or "6bit"
+            remote_low_mem = bool((readiness or {}).get("lowMemoryProfile"))
             explanation = f"Connected to {self._host_label(hid)} ({answer.get('version', RELEASE_VERSION)})."
             lifecycle = build_host_lifecycle(
                 "ready",
@@ -628,7 +847,8 @@ class Broker:
                 action="none",
                 action_label="Ready",
                 can_retry=False,
-                diagnostics={**diagnostics, "remoteVersion": answer.get("version"), "gpuStatus": answer.get("gpuStatus")},
+                diagnostics={**diagnostics, "remoteVersion": answer.get("version"), "gpuStatus": answer.get("gpuStatus"),
+                             **({"readiness": readiness} if readiness else {})},
                 inspection=cached_insp,
             )
             return {
@@ -646,6 +866,12 @@ class Broker:
                 "reason": explanation,
                 "version": answer.get("version"),
                 "capabilities": caps,
+                "selectedQuantization": remote_quant,
+                "quantizationTier": remote_quant,
+                "executionProfile": "low_memory_4bit" if remote_quant == "4bit" else ("low_memory" if remote_low_mem else "standard"),
+                "lowMemory4BitReady": remote_quant == "4bit",
+                "modelRepo": (readiness or {}).get("modelRepo"),
+                "modelRevision": (readiness or {}).get("modelRevision"),
                 "hardware": cached_insp.get("hardware") if cached_insp else None,
                 "gpuStatus": answer.get("gpuStatus"),
                 **lifecycle,
@@ -849,6 +1075,77 @@ class Broker:
         self._save_registry()
         return {"connectedHostId": entry["id"], "inspection": insp, **self.list_hosts()}
 
+    def _publish_remote_deployment(self, host_id: str, deployed_path: str | None, new_state: str, version_or_err) -> None:
+        with self.lock:
+            target = self._remote_entry(host_id)
+            if not target:
+                return
+            candidate_registry = json.loads(json.dumps(self.registry))
+            candidate_target = next((h for h in candidate_registry.get("remoteHosts", []) if h["id"] == host_id), None)
+            if not candidate_target:
+                return
+            if deployed_path:
+                candidate_target["backendPath"] = deployed_path
+                candidate_target["remoteRepo"] = deployed_path
+            candidate_target["lastState"] = new_state
+            if new_state == "ready":
+                candidate_target["lastVersion"] = version_or_err
+                candidate_target["lastError"] = None
+            elif new_state == "failed":
+                candidate_target["lastError"] = version_or_err
+            # Persist durably BEFORE mutating in-memory registry or live transport.
+            saved = save_registry(candidate_registry, self.hosts_path)
+            self.registry = saved
+            if new_state == "ready":
+                self._remote_inspections.pop(host_id, None)
+            updated_target = self._remote_entry(host_id)
+            if updated_target:
+                self.transports[host_id] = self._make_ssh_transport(updated_target)
+
+    def _reconcile_remote_pending(self, host_id: str) -> None:
+        """Reconcile any unconfirmed remote activation via target status-by-ID, live health on committed path, and durable registry publish."""
+        entry = self._remote_entry(host_id)
+        if entry is None:
+            return
+        reconciled = self.provisioner.reconcile_pending_operation(entry)
+        if not reconciled or reconciled.get("subState") != "publication_unconfirmed":
+            return
+        deployed_path = reconciled.get("deployedPath")
+        op_id = reconciled.get("operationId")
+        if not deployed_path or not op_id:
+            return
+        candidate_entry = {**entry, "backendPath": deployed_path, "remoteRepo": deployed_path}
+        cand_tr = self._make_ssh_transport(candidate_entry)
+        try:
+            health = cand_tr.rpc({"op": "health"})
+        except (OSError, TransportError, ValueError):
+            return
+        if not isinstance(health, dict):
+            return
+        caps = health.get("capabilities") if isinstance(health.get("capabilities"), dict) else {}
+        if "protocolVersion" not in caps and "protocolVersion" in health:
+            caps = {**caps, "protocolVersion": health.get("protocolVersion")}
+        compat = evaluate_backend_compatibility(
+            health.get("version"),
+            backend_path=deployed_path,
+            capabilities=caps,
+        )
+        readiness = health.get("readiness") if isinstance(health.get("readiness"), dict) else None
+        if (
+            not compat["compatible"]
+            or health.get("version") != RELEASE_VERSION
+            or health.get("engine") != ENGINE_ID
+            or health.get("ready") is not True
+            or readiness is None
+            or readiness.get("ready") is not True
+        ):
+            return
+        try:
+            self._publish_remote_deployment(host_id, deployed_path, "ready", RELEASE_VERSION)
+        except OSError:
+            return
+        self.provisioner.mark_publication_confirmed(host_id, op_id, deployed_path)
+
     def start_host_provision(self, host_id: str, *, repair: bool = False, env_overrides: dict | None = None) -> dict:
         if host_id == "local":
             self.registry["localConfigured"] = True
@@ -860,22 +1157,7 @@ class Broker:
             raise RemoteError("not_found", f"Unknown remote host '{host_id}'.")
 
         def on_deployed(deployed_path, new_state, version_or_err):
-            with self.lock:
-                target = self._remote_entry(host_id)
-                if not target:
-                    return
-                if deployed_path:
-                    target["backendPath"] = deployed_path
-                    target["remoteRepo"] = deployed_path
-                target["lastState"] = new_state
-                if new_state == "ready":
-                    target["lastVersion"] = version_or_err
-                    target["lastError"] = None
-                    self._remote_inspections.pop(host_id, None)
-                elif new_state == "failed":
-                    target["lastError"] = version_or_err
-                self.transports[host_id] = self._make_ssh_transport(target)
-                self._save_registry()
+            self._publish_remote_deployment(host_id, deployed_path, new_state, version_or_err)
 
         op = self.provisioner.start_remote_provision(
             entry,
@@ -902,6 +1184,8 @@ class Broker:
         return self.list_hosts()
 
     def test_host(self, host_id):
+        if host_id != "local":
+            self._reconcile_remote_pending(host_id)
         self.provisioner.clear_finished_operation(host_id)
         _, tr = self._transport_for_id(host_id)
         return self._probe_host(host_id, tr)
@@ -963,17 +1247,39 @@ class Broker:
                     "bad_request",
                     "Explicit user confirmation (confirmQuantization='4bit' or '6bit') is required before changing model quantization.",
                 )
-            self.registry["localQuantization"] = confirm
-            self._save_registry()
-            if confirm == "6bit":
-                op_state = self.provisioner.start_local_qualification(quantization="6bit")
-                return {"operation": op_state, "selectedQuantization": "6bit", **self.list_hosts()}
             insp = inspect_local_environment(home=self.home)
+            is_working_host = bool((insp.get("readiness") or {}).get("ready"))
+
+            def _commit_tier(op_res):
+                if isinstance(op_res, dict) and op_res.get("state") == "ready":
+                    with self.lock:
+                        self.registry["localQuantization"] = confirm
+                        self._save_registry()
+
+            if not is_working_host:
+                # Fresh/unready host: retain requested tier as resumable intent with no Ready claim.
+                self.registry["localQuantization"] = confirm
+                self._save_registry()
+            if confirm == "6bit":
+                op_state = (
+                    self.provisioner.start_local_qualification(quantization="6bit", on_finished=_commit_tier)
+                    if is_working_host
+                    else self.provisioner.start_local_qualification(quantization="6bit")
+                )
+                return {"operation": op_state, "selectedQuantization": self.registry.get("localQuantization") or "6bit", "requestedQuantization": "6bit", **self.list_hosts()}
             if insp["summary"]["lowMemory4BitReady"]:
-                op_state = self.provisioner.start_local_qualification(quantization="4bit")
+                op_state = (
+                    self.provisioner.start_local_qualification(quantization="4bit", on_finished=_commit_tier)
+                    if is_working_host
+                    else self.provisioner.start_local_qualification(quantization="4bit")
+                )
             else:
-                op_state = self.provisioner.start_local_provision(low_memory_4bit=True)
-            return {"operation": op_state, "selectedQuantization": "4bit", **self.list_hosts()}
+                op_state = (
+                    self.provisioner.start_local_provision(low_memory_4bit=True, on_finished=_commit_tier)
+                    if is_working_host
+                    else self.provisioner.start_local_provision(low_memory_4bit=True)
+                )
+            return {"operation": op_state, "selectedQuantization": self.registry.get("localQuantization") or "6bit", "requestedQuantization": "4bit", **self.list_hosts()}
         if op == "health":
             selected = request.get("hostId") or self.registry.get("selectedHostId", "local")
             hid, tr = self._transport_for_id(selected)
@@ -1068,7 +1374,9 @@ class Broker:
                 return {"profiles": list_profiles(), "languages": ["it", "en"]}
 
         ident = request.get("jobId")
-        hid = self._host_for_job(ident) if ident else self.registry.get("selectedHostId", "local")
+        explicit_host = request.get("hostId")
+        mutating_op = op in {"start", "resume", "cancel", "preview", "cleanup", "accept-review", "set-narrator", "delivered"}
+        hid = self._host_for_job(ident, host_id=explicit_host, mutating=mutating_op) if ident else (explicit_host or self.registry.get("selectedHostId", "local"))
         _, tr = self._transport_for_id(hid)
         answer = tr.rpc(request, body)
         answer = answer.get("job", answer)
@@ -1077,44 +1385,67 @@ class Broker:
             return self.public(answer, host_id=hid)
         return answer
 
-    def delivery(self, ident):
-        with self.lock:
+    def _find_existing_desktop_copy(self, base_name, artifact):
+        for index in range(1, 101):
+            candidate = base_name if index == 1 else f"{Path(base_name).stem} ({index}).m4b"
+            path = self.desktop / candidate
+            if path.is_symlink() or not path.is_file():
+                continue
+            try:
+                st = path.stat()
+                if st.st_size == artifact["size"] and sha(path) == artifact["sha256"]:
+                    st_after = path.stat()
+                    if [st.st_dev, st.st_ino, st.st_size, st.st_ctime_ns] == [
+                        st_after.st_dev, st_after.st_ino, st_after.st_size, st_after.st_ctime_ns
+                    ]:
+                        return path
+            except OSError:
+                continue
+        return None
+
+    def delivery(self, ident, host_id=None):
+        hid = self._host_for_job(ident, host_id=host_id)
+        pair = (hid, ident)
+        with self._delivery_lock(hid, ident):
             self.local(ident).mkdir(mode=0o700, exist_ok=True)
-            hid = self._host_for_job(ident)
             _, tr = self._transport_for_id(hid)
             reply = tr.rpc({"op": "get", "jobId": ident})
             job = reply.get("job", reply)
             artifact = job.get("artifact")
-            if job["status"] not in {"remote_ready", "completed_verified"} or not artifact:
+            if job["status"] not in {"remote_ready", "completed_verified"} or not valid_artifact(artifact):
                 raise RemoteError("not_ready", "No validated M4B is ready for delivery.")
-            if not self.receipt(job):
+            proof = self.receipt(job, host_id=hid)
+            if not proof:
                 base = filename(artifact["filename"])
-                request = {"op": "download", "jobId": ident, "artifact": "book"}
                 tick = time.monotonic()
+                path = self._find_existing_desktop_copy(base, artifact)
+                if path is None:
+                    request = {"op": "download", "jobId": ident, "artifact": "book"}
 
-                def progress(sent, count):
-                    self.transfer[ident] = {
-                        "type": "progress", "stageKey": "deliver",
-                        "stageLabel": "Transferring verified M4B", "progress": 96 + 3 * sent / count,
-                        "deliveryBytes": sent, "deliveryTotalBytes": count, "connectionStatus": "Verified delivery",
-                        "elapsedSeconds": time.monotonic() - tick,
-                    }
+                    def progress(sent, count):
+                        self.transfer[pair] = {
+                            "type": "progress", "stageKey": "deliver",
+                            "stageLabel": "Transferring verified M4B", "progress": 96 + 3 * sent / count,
+                            "deliveryBytes": sent, "deliveryTotalBytes": count, "connectionStatus": "Verified delivery",
+                            "elapsedSeconds": time.monotonic() - tick,
+                        }
 
-                for index in range(1, 101):
-                    selected = base if index == 1 else f"{Path(base).stem} ({index}).m4b"
-                    try:
-                        path = deliver(tr, request, self.desktop, selected, progress=progress)
-                    except FileExistsError:
-                        continue
-                    break
-                else:
-                    raise RemoteError("filename_collision", "Every Desktop filename variant already exists.")
+                    for index in range(1, 101):
+                        selected = base if index == 1 else f"{Path(base).stem} ({index}).m4b"
+                        try:
+                            path = deliver(tr, request, self.desktop, selected, progress=progress)
+                        except FileExistsError:
+                            continue
+                        break
+                    else:
+                        raise RemoteError("filename_collision", "Every Desktop filename variant already exists.")
                 stat = path.stat()
                 if path.is_symlink() or stat.st_size != artifact["size"] or sha(path) != artifact["sha256"]:
                     raise RemoteError("checksum_conflict", "Desktop bytes differ from the remote receipt.")
                 atomic_json(
-                    self.local(ident) / "delivery.json",
+                    self._receipt_file(ident, hid),
                     {
+                        "hostId": hid,
                         "filename": path.name,
                         "sha256": artifact["sha256"],
                         "fileIdentity": [stat.st_dev, stat.st_ino, stat.st_size, stat.st_ctime_ns],
@@ -1122,56 +1453,122 @@ class Broker:
                         "transferSeconds": time.monotonic() - tick,
                     },
                 )
-            answer = tr.rpc({"op": "delivered", "jobId": ident, "sha256": artifact["sha256"]})
-            self.errors.pop(ident, None)
-            self.transfer.pop(ident, None)
-            return self.public(answer.get("job", answer), host_id=hid)
+                proof = self.receipt(job, host_id=hid)
+                if not proof:
+                    raise RemoteError("checksum_conflict", "Persisted Desktop receipt failed verification.")
+            if job["status"] == "remote_ready":
+                answer = tr.rpc({"op": "delivered", "jobId": ident, "sha256": artifact["sha256"]})
+                job = answer.get("job", answer)
+            else:
+                prior_sha = job.get("deliveredSha256")
+                if prior_sha and prior_sha != artifact["sha256"]:
+                    raise RemoteError("checksum_conflict", "Committed remote delivery hash differs from artifact.")
+            self.errors.pop(pair, None)
+            self.transfer.pop(pair, None)
+            self._bind_job_host(ident, hid)
+            return self.public(job, host_id=hid)
 
-    def open_artifact(self, ident, artifact):
-        hid = self._host_for_job(ident)
+    def open_artifact(self, ident, artifact, host_id=None, expected_evidence_sha=None):
+        hid = self._host_for_job(ident, host_id=host_id)
         _, tr = self._transport_for_id(hid)
         answer = tr.rpc({"op": "get", "jobId": ident})
         job = answer.get("job", answer)
         if artifact == "book":
-            local = self.receipt(job)
+            local = self.receipt(job, host_id=hid)
             if job["status"] != "completed_verified" or not local:
                 raise RemoteError("not_ready", "The local copy is not verified.")
             return Path(local["path"])
         review = re.fullmatch(r"review-([1-9][0-9]{0,8})", artifact)
         wanted = job.get("preview") if artifact == "preview" else None
+        ver = job.get("verification") if isinstance(job.get("verification"), dict) else {}
         if artifact != "cover" and not wanted and not (
             review and job["status"] == "needs_review"
-            and int(review[1]) in job.get("verification", {}).get("unresolved", [])
+            and int(review[1]) in ver.get("unresolved", [])
         ):
             raise RemoteError("not_ready", "The requested audio is not ready.")
-        directory = self.local(ident)
-        directory.mkdir(mode=0o700, exist_ok=True)
-        target = directory / f"{artifact}.wav"
-        if wanted and target.is_file() and not target.is_symlink() and sha(target) == wanted["sha256"]:
-            return target
+        current_ev_sha = ver.get("reviewEvidenceSha256")
+        if review and expected_evidence_sha is not None and current_ev_sha != expected_evidence_sha:
+            raise RemoteError("artifact_conflict", "The requested review evidence is stale.")
+        host_digest = hashlib.sha256(hid.encode("utf-8")).hexdigest()
+        if review:
+            ev_digest = (
+                current_ev_sha
+                if isinstance(current_ev_sha, str) and re.fullmatch(r"[a-f0-9]{64}", current_ev_sha)
+                else hashlib.sha256(b"unsealed").hexdigest()
+            )
+            phase = ver.get("reviewPhase") or ("processed" if ver.get("postprocessScreen") is not None else "raw")
+            if phase not in {"raw", "processed"}:
+                phase = "raw"
+            directory = self.local(ident) / "artifacts" / host_digest / ev_digest / phase
+        else:
+            directory = self.local(ident) / "artifacts" / host_digest
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if wanted:
+            wanted_sha = wanted.get("sha256")
+            if isinstance(wanted_sha, str) and re.fullmatch(r"[a-f0-9]{64}", wanted_sha):
+                cached = directory / f"preview-{wanted_sha}.wav"
+                if cached.is_file() and not cached.is_symlink() and sha(cached) == wanted_sha:
+                    return cached
         with tempfile.NamedTemporaryFile(dir=directory, suffix=".part") as staged:
             request = {"op": "download", "jobId": ident, "artifact": artifact}
+            if review and expected_evidence_sha is not None:
+                request["evidenceSha256"] = expected_evidence_sha
             with tr.download(request) as (header, stream):
                 limit = 12 * 1024**2 if artifact == "cover" else 8 * 1024**2
+                header_sha = header.get("sha256")
                 if (
-                    wanted and (header["size"], header["sha256"]) != (wanted["size"], wanted["sha256"])
+                    not isinstance(header_sha, str) or not re.fullmatch(r"[a-f0-9]{64}", header_sha)
+                    or wanted and (header["size"], header_sha) != (wanted["size"], wanted["sha256"])
                     or not 1 <= header["size"] <= limit
                 ):
                     raise RemoteError("checksum_conflict", "The artifact receipt changed or exceeds its size limit.")
                 if artifact == "cover":
                     if not re.fullmatch(r"cover\.(jpg|png|gif|webp)", header["filename"]):
                         raise RemoteError("checksum_conflict", "Unrecognized cover file format.")
-                    target = directory / header["filename"]
+                    ext = Path(header["filename"]).suffix
+                    target = directory / f"cover-{header_sha}{ext}"
+                elif review:
+                    target = directory / f"{artifact}-{header_sha}.wav"
+                else:
+                    target = directory / f"{artifact}-{header_sha}.wav"
                 checksum = hashlib.sha256()
+                total_bytes = 0
                 while blob := stream.read(1024**2):
                     staged.write(blob)
                     checksum.update(blob)
-                if checksum.hexdigest() != header["sha256"]:
+                    total_bytes += len(blob)
+                    if total_bytes > limit:
+                        raise RemoteError("checksum_conflict", "Artifact exceeded its size limit during transfer.")
+                if total_bytes != header["size"] or checksum.hexdigest() != header_sha:
                     raise RemoteError("checksum_conflict", "Artifact checksum verification failed.")
             staged.flush()
+            if target.exists():
+                if target.is_symlink() or not target.is_file() or sha(target) != header_sha:
+                    raise RemoteError("checksum_conflict", "Immutable artifact cache collision detected.")
+                return target
             from studio98.book import temporary_file
             temporary_file(target, lambda file: file.write_bytes(Path(staged.name).read_bytes()))
         return target
+
+    def _fetch_pending_deliveries(self, tr):
+        jobs = []
+        offset = 0
+        try:
+            while True:
+                reply = tr.rpc({"op": "pending-deliveries", "limit": 200, "offset": offset})
+                page = reply.get("jobs")
+                if not isinstance(page, list):
+                    raise ValueError("Invalid pending-deliveries response.")
+                jobs.extend(page)
+                next_offset = reply.get("nextOffset")
+                if not isinstance(next_offset, int) or next_offset <= offset or not page:
+                    break
+                offset = next_offset
+            return jobs
+        except RemoteError as error:
+            if error.code == "bad_request" and "Unsupported" in str(error):
+                return tr.rpc({"op": "list"})["jobs"]
+            raise
 
     def watch(self, stop):
         while not stop.is_set():
@@ -1180,26 +1577,52 @@ class Broker:
                     if isinstance(tr, LocalSubprocessTransport) and not tr.is_runtime_ready():
                         continue
                     tr.rpc({"op": "health"})
-                    for job in tr.rpc({"op": "list"})["jobs"]:
-                        self._bind_job_host(job.get("jobId"), hid)
-                        if job["status"] in {"remote_ready", "completed_verified"}:
-                            if job["status"] == "completed_verified" and (receipt := self.receipt(job)):
-                                if (
-                                    self.retention_days and not job.get("intermediatesCleaned")
-                                    and time.time() - receipt["verifiedAt"] >= self.retention_days * 86400
-                                ):
-                                    tr.rpc({"op": "cleanup", "jobId": job["jobId"]})
-                                continue
-                            ident = job["jobId"]
-                            try:
-                                self.delivery(ident)
-                            except (OSError, TransportError) as error:
-                                self.transfer.pop(ident, None)
-                                self.errors[ident] = {
-                                    "code": getattr(error, "code", "delivery_pending"),
-                                    "message": "Delivery will retry. The M4B is retained.",
-                                }
-                except (OSError, TransportError):
+                    pending_jobs = self._fetch_pending_deliveries(tr)
+                    for job in pending_jobs:
+                        try:
+                            ident = job.get("jobId")
+                            self._bind_job_host(ident, hid)
+                            if job.get("status") in {"remote_ready", "completed_verified"}:
+                                if job["status"] == "completed_verified" and (receipt := self.receipt(job, host_id=hid)):
+                                    verified_at = receipt.get("verifiedAt")
+                                    delivered_sha = job.get("deliveredSha256")
+                                    if (
+                                        self.retention_days
+                                        and not job.get("intermediatesCleaned")
+                                        and isinstance(delivered_sha, str)
+                                        and delivered_sha == receipt.get("sha256")
+                                        and self._valid_verified_at(verified_at)
+                                        and time.time() - verified_at >= self.retention_days * 86400
+                                    ):
+                                        with self._delivery_lock(hid, ident):
+                                            fresh_reply = tr.rpc({"op": "get", "jobId": ident})
+                                            fresh_job = fresh_reply.get("job", fresh_reply)
+                                            fresh_receipt = self.receipt(fresh_job, host_id=hid)
+                                            fresh_delivered = fresh_job.get("deliveredSha256")
+                                            fresh_verified_at = fresh_receipt.get("verifiedAt") if fresh_receipt else None
+                                            if (
+                                                fresh_job.get("status") == "completed_verified"
+                                                and not fresh_job.get("intermediatesCleaned")
+                                                and fresh_receipt is not None
+                                                and isinstance(fresh_delivered, str)
+                                                and fresh_delivered == fresh_receipt.get("sha256")
+                                                and self._valid_verified_at(fresh_verified_at)
+                                                and time.time() - fresh_verified_at >= self.retention_days * 86400
+                                            ):
+                                                tr.rpc({"op": "cleanup", "jobId": ident})
+                                    continue
+                                try:
+                                    self.delivery(ident, host_id=hid)
+                                except (OSError, ValueError, TransportError) as error:
+                                    pair = (hid, ident)
+                                    self.transfer.pop(pair, None)
+                                    self.errors[pair] = {
+                                        "code": getattr(error, "code", "delivery_pending"),
+                                        "message": "Delivery will retry. The M4B is retained.",
+                                    }
+                        except Exception:
+                            continue
+                except (OSError, ValueError, TransportError):
                     pass
             stop.wait(10)
 
@@ -1208,7 +1631,13 @@ def local_transport(store):
     def endpoint(request, body):
         try:
             if request["op"] == "download":
-                header, path = open_book_artifact(store, request["jobId"], request.get("artifact", "book"))
+                ev_sha = request.get("evidenceSha256")
+                header, path = open_book_artifact(
+                    store,
+                    request["jobId"],
+                    request.get("artifact", "book"),
+                    expected_evidence_sha=ev_sha,
+                )
                 return header, path.open("rb")
             return wire_reply(dispatch(store, request, body))
         except StudioError as error:

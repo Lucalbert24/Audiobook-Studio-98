@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 import base64
+from contextlib import contextmanager
+import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
 import platform
 import re
+import secrets
 import shlex
 import shutil
 import signal
@@ -208,12 +211,140 @@ def _verify_model_snapshot(home: Path, model: dict, *, deep_verify: bool = False
     }
 
 
+UNCONFIRMED_SUBSTATES = frozenset({
+    "rollback_unconfirmed",
+    "stage_unconfirmed",
+    "publication_unconfirmed",
+    "activation_unconfirmed",
+})
+
+
+@contextmanager
+def admission_lock(home: Path | None = None):
+    """Short-lived exclusive flock serializing admission checks, Store.insert, and activation marker updates."""
+    base = Path(home) if home is not None else current_home()
+    act_dir = base / "activation"
+    act_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    lock_path = act_dir / "admission.lock"
+    with lock_path.open("a+", encoding="utf-8") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+def read_active_activation(home: Path | None = None) -> dict | None:
+    """Return active/unresolved target activation marker if present."""
+    base = Path(home) if home is not None else current_home()
+    marker = base / "activation" / "active.json"
+    if not marker.is_file():
+        return None
+    try:
+        data = json.loads(marker.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and data.get("operationId"):
+            return data
+        return {"operationId": "corrupt", "phase": "rollback_unconfirmed"}
+    except (OSError, ValueError):
+        return {"operationId": "corrupt", "phase": "rollback_unconfirmed"}
+
+
+def assess_host_readiness(inspection: dict) -> dict:
+    """Single pure readiness decision over explicit inspection facts."""
+    summary = inspection.get("summary") or {}
+    qualification = inspection.get("qualification") or {}
+    hardware = inspection.get("hardware") or {}
+    activation = inspection.get("activation") or {}
+    deps_ready = bool(summary.get("dependenciesReady"))
+    models_ready = bool(summary.get("modelsReady"))
+    lowmem_ready = bool(summary.get("lowMemory4BitReady"))
+    selected_quant = str(summary.get("selectedQuantization") or "6bit")
+    weights_ready = lowmem_ready if selected_quant == "4bit" else models_ready
+    qual_required = bool(qualification.get("required"))
+    qual_failed = qualification.get("qualified") is False
+    qual_passed = qualification.get("qualified") is True
+
+    disk_free_gb = hardware.get("diskFreeGb")
+    low_disk = type(disk_free_gb) in {int, float} and float(disk_free_gb) < 8.0
+
+    if activation.get("blocked"):
+        state = "failed" if activation.get("phase") == "rollback_unconfirmed" else "validating"
+        conversion_enabled = False
+    elif hardware.get("appleSilicon") is False or low_disk:
+        state = "failed"
+        conversion_enabled = False
+    elif not deps_ready:
+        state = "installation_required"
+        conversion_enabled = False
+    elif not weights_ready:
+        state = "downloading_models"
+        conversion_enabled = False
+    elif qual_failed or (qual_required and not qual_passed):
+        state = "qualification_required"
+        conversion_enabled = False
+    elif summary.get("conversionEnabled") is False:
+        state = "validating"
+        conversion_enabled = False
+    else:
+        state = "ready"
+        conversion_enabled = True
+
+    low_mem_profile = bool(
+        qualification.get("lowMemoryProfile")
+        if qualification.get("lowMemoryProfile") is not None
+        else (selected_quant == "4bit" or bool(hardware.get("ramGb") and hardware["ramGb"] < 12.0))
+    )
+    selected_repo = VOXTRAL_4BIT_REPO if selected_quant == "4bit" else VOXTRAL_6BIT_REPO
+    selected_rev = VOXTRAL_4BIT_REV if selected_quant == "4bit" else VOXTRAL_6BIT_REV
+
+    return {
+        "ready": conversion_enabled,
+        "state": state,
+        "conversionEnabled": conversion_enabled,
+        "selectedQuantization": selected_quant,
+        "lowMemoryProfile": low_mem_profile,
+        "modelRepo": selected_repo,
+        "modelRevision": selected_rev,
+        "dependenciesReady": deps_ready,
+        "selectedWeightsReady": weights_ready,
+        "missingComponents": list(summary.get("missingComponents") or []),
+    }
+
+
+def resolve_upload_tier(hw: dict, qual: dict | None, requested_quantization: str | None = None) -> tuple[bool, str]:
+    """Canonical worker tier selection for new uploads (guards against stale RAM-mismatched passes)."""
+    ram_gb = hw.get("ramGb")
+    is_low_ram = bool(ram_gb and ram_gb < 12.0)
+    qual_passed = bool(qual and qual.get("passed"))
+    qual_ram = qual.get("ramGb") if isinstance(qual, dict) else None
+    qual_matches_ram = qual_passed and (
+        not (ram_gb and qual_ram)
+        or (is_low_ram == (qual_ram < 12.0))
+    )
+    if is_low_ram:
+        if not qual_passed:
+            from studio98.store import StudioError
+            raise StudioError(
+                "hardware_unviable",
+                "Complete Hardware Qualification on this low-memory Mac before starting conversion.",
+            )
+        low_mem = bool(qual.get("lowMemoryProfile"))
+        quant = "4bit" if (requested_quantization == "4bit" or qual.get("quantizationTier") == "4bit") else "6bit"
+        return low_mem, quant
+    if requested_quantization == "4bit":
+        return True, "4bit"
+    if qual_matches_ram and qual.get("quantizationTier") == "4bit" and qual.get("lowMemoryProfile"):
+        return True, "4bit"
+    return False, "6bit"
+
+
 def inspect_local_environment(
     home: Path | None = None,
     root: Path = ROOT,
     *,
     deep_verify: bool = False,
     models_manifest_override: str | Path | None = None,
+    trial_tx_id: str | None = None,
 ) -> dict:
     """Inspect local hardware, native tools, Python profiles, model caches, and qualification."""
     target_home = Path(home) if home is not None else current_home()
@@ -273,7 +404,7 @@ def inspect_local_environment(
         _verify_model_snapshot(target_home, m, deep_verify=deep_verify)
         for m in _models_manifest(root, manifest_override=models_manifest_override)
     ]
-    models_ready = all(m["ready"] for m in models_report)
+    models_ready = bool(models_report) and all(m["ready"] for m in models_report)
     local_ready_marker = (runtime_dir / "local.ready").is_file()
 
     all_components_ready = native_ready and profiles_ready and models_ready and local_ready_marker
@@ -357,27 +488,72 @@ def inspect_local_environment(
     failed_stage = None
     failure_telemetry = None
     qualification_failed_reason = None
-    qual_tier = str(qual.get("quantizationTier") or "6bit") if qual else None
-    qual_matches_hw = bool(qual and (qual.get("ramGb") == ram_gb or qual_tier == "4bit"))
-    if qual_matches_hw and qual_tier == selected_quant:
-        qualified = bool(qual.get("passed"))
-        low_memory_profile = bool(qual.get("lowMemoryProfile"))
-        quantization_tier = qual_tier or selected_quant
-        active_model_repo = str(qual.get("modelRepo") or selected_repo)
-        active_model_rev = str(qual.get("modelRevision") or selected_rev)
+    qual_file = target_home / "qualification.json"
+    qual_file_exists = qual_file.is_file()
+    qual_corrupt = qual_file_exists and not isinstance(qual, dict)
+    qual_tier = str(qual.get("quantizationTier") or "6bit") if isinstance(qual, dict) else None
+    qual_ram = qual.get("ramGb") if isinstance(qual, dict) else None
+    ram_matches = (
+        type(qual_ram) in {int, float}
+        and type(ram_gb) in {int, float}
+        and round(float(qual_ram), 1) == round(float(ram_gb), 1)
+    )
+    qual_repo = qual.get("modelRepo") if isinstance(qual, dict) else None
+    qual_rev = qual.get("modelRevision") if isinstance(qual, dict) else None
+    repo_matches = isinstance(qual_repo, str) and qual_repo == selected_repo
+    rev_matches = isinstance(qual_rev, str) and qual_rev == selected_rev
+    expected_low_mem = (selected_quant == "4bit") or low_ram
+    qual_low_mem = qual.get("lowMemoryProfile") if isinstance(qual, dict) else None
+    low_mem_matches = qual_low_mem is None or bool(qual_low_mem) == expected_low_mem
+    expected_cache = (
+        32 * 1024**2 if selected_quant == "4bit"
+        else (64 * 1024**2 if low_ram else 384 * 1024**2)
+    )
+    qual_cache = qual.get("cacheBytes", qual.get("cacheLimitBytes")) if isinstance(qual, dict) else None
+    cache_matches = (
+        qual_cache is None
+        or (type(qual_cache) is int and qual_cache == expected_cache)
+    )
+    qual_matches_hw = bool(
+        isinstance(qual, dict)
+        and qual_tier == selected_quant
+        and ram_matches
+        and repo_matches
+        and rev_matches
+        and low_mem_matches
+        and cache_matches
+    )
+    if qual_corrupt:
+        qualified = False
+        qualification_required = True
+        qualification_failed_reason = "Saved qualification record is unreadable or corrupt; run Hardware Qualification again."
+    elif qual_matches_hw:
+        qualified = qual.get("passed") is True
+        low_memory_profile = expected_low_mem
+        quantization_tier = selected_quant
+        active_model_repo = selected_repo
+        active_model_rev = selected_rev
         if not qualified:
             failed_stage = qual.get("failedStage")
             failure_telemetry = qual.get("failureTelemetry")
             qualification_failed_reason = str(qual.get("reason") or "Hardware qualification did not pass.")
+    elif isinstance(qual, dict) and qual.get("passed") is False and qual_tier == selected_quant:
+        qualified = False
+        low_memory_profile = expected_low_mem
+        failed_stage = qual.get("failedStage")
+        failure_telemetry = qual.get("failureTelemetry")
+        qualification_failed_reason = str(qual.get("reason") or "Hardware qualification did not pass.")
     elif selected_quant == "4bit" and lowmem_4bit_ready and deps_and_models_ready:
         qualification_required = True
-        if qual and not qual.get("passed"):
+        low_memory_profile = True
+        if isinstance(qual, dict) and not qual.get("passed"):
             failure_telemetry = qual.get("failureTelemetry")
             failed_stage = qual.get("failedStage")
     elif low_ram and deps_and_models_ready:
         qualification_required = True
-    elif deps_and_models_ready and not local_ready_marker:
-        # Fresh 16 GB+ install after dependencies/models are verified, before qualification has run.
+        low_memory_profile = True
+    elif deps_and_models_ready and (not local_ready_marker or isinstance(qual, dict)):
+        # Fresh 16 GB+ install or mismatched/stale qualification record requires re-qualification.
         qualification_required = True
 
     if qualified is True:
@@ -420,7 +596,7 @@ def inspect_local_environment(
         or (deps_and_models_ready and not conversion_enabled)
     )
 
-    return {
+    result = {
         "version": RELEASE_VERSION,
         "hardware": {
             "appleSilicon": apple_silicon,
@@ -520,6 +696,16 @@ def inspect_local_environment(
             "sufficientDisk": sufficient_disk,
         },
     }
+    active_act = read_active_activation(target_home)
+    act_blocked = bool(active_act is not None and (not trial_tx_id or active_act.get("operationId") != trial_tx_id))
+    result["activation"] = {
+        "active": active_act is not None,
+        "blocked": act_blocked,
+        "operationId": active_act.get("operationId") if active_act else None,
+        "phase": active_act.get("phase") if active_act else None,
+    }
+    result["readiness"] = assess_host_readiness(result)
+    return result
 
 
 def ensure_pairing_key(home: Path | None = None) -> str:
@@ -765,7 +951,7 @@ _REMOTE_INSPECT_SCRIPT = r"""
 set -euo pipefail
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 target_home="${1:-}"
-expected_version="${2:-1.0.0-beta.1}"
+expected_version="${2:-1.0.0-beta.3}"
 if [[ -z "$target_home" ]]; then
   target_home="$HOME/Library/Application Support/Studio98 Public"
 fi
@@ -947,7 +1133,7 @@ def build_backend_archive(root: Path = ROOT) -> tuple[bytes, str]:
     buf_file.close()
     try:
         include_installer = (
-            "setup", "studio", "remote-deploy", "provision.py", "sample.py",
+            "activation", "setup", "studio", "remote-deploy", "provision.py", "sample.py",
             "models.json", "models-lowmem.json", "native.lock", "tts.lock", "whisper.lock", "peer.lock",
             "voice.in", "native-manifest.json", "python-manifest.json",
         )
@@ -999,6 +1185,181 @@ class ProvisioningManager:
         self._lock = Lock()
         self._ops: dict[str, dict] = {}
         self._procs: dict[str, subprocess.Popen] = {}
+        self._load_pending_ops()
+
+    def _pending_ops_path(self) -> Path:
+        return self._effective_home() / "pending-operations.json"
+
+    def _load_pending_ops(self) -> None:
+        path = self._pending_ops_path()
+        if not path.is_file():
+            return
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                for hid, rec in data.items():
+                    if isinstance(rec, dict) and rec.get("operationId"):
+                        self._ops[str(hid)] = dict(rec)
+        except (OSError, ValueError):
+            pass
+
+    def _persist_pending_ops_locked(self) -> None:
+        from studio98.text import atomic_json
+        pending = {
+            hid: {k: v for k, v in op.items() if k != "logs"}
+            for hid, op in self._ops.items()
+            if op.get("operationId") and (op.get("active") or op.get("subState") in UNCONFIRMED_SUBSTATES)
+        }
+        path = self._pending_ops_path()
+        if pending:
+            atomic_json(path, pending)
+        elif path.is_file():
+            path.unlink(missing_ok=True)
+
+    def _commit_local_transaction(self, home: Path, operation_id: str, *, expected_tier: str | None = None) -> tuple[bool, str | None]:
+        """Transition a qualified local trial transaction through trial_ready to durable commit."""
+        op_journal = home / "activation" / "ops" / f"{operation_id}.json"
+        helper = home / "activation" / "helper" / "activation"
+        if not helper.is_file():
+            helper = self.root / "installer" / "activation"
+        if not (op_journal.is_file() and helper.is_file()):
+            return False, "missing local activation journal or helper; commit unconfirmed"
+        env = {**os.environ, "STUDIO98_HOME": str(home)}
+        try:
+            ready_proc = subprocess.run(
+                [str(helper), "mark-trial-ready", operation_id],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=30,
+            )
+            if ready_proc.returncode != 0:
+                return False, (ready_proc.stderr or "").strip() or f"mark-trial-ready exited {ready_proc.returncode}"
+            commit_proc = subprocess.run(
+                [str(helper), "commit", operation_id],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=30,
+            )
+        except subprocess.TimeoutExpired:
+            return False, "local commit timed out"
+        except Exception as exc:
+            return False, f"local commit error: {exc}"
+        if commit_proc.returncode != 0:
+            return False, (commit_proc.stderr or "").strip() or f"local commit exited {commit_proc.returncode}"
+        for line in reversed((commit_proc.stdout or "").splitlines()):
+            line = line.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                proof = json.loads(line)
+            except ValueError:
+                continue
+            if self._verify_terminal_proof(
+                proof,
+                operation_id,
+                set(),
+                allowed_tx={"committed"},
+                expected_tier=expected_tier,
+            ):
+                return True, None
+        return False, "local commit returned no valid terminal proof"
+
+    def mark_publication_confirmed(self, host_id: str, operation_id: str, deployed_path: str) -> dict | None:
+        """Clear a reconciled publication_unconfirmed record after durable registry save and live health proof."""
+        with self._lock:
+            op = self._ops.get(host_id)
+            if not op or op.get("operationId") != operation_id:
+                return self.get_operation(host_id)
+            op.update(
+                active=False,
+                state="ready",
+                subState=None,
+                phase="completed",
+                deployedPath=deployed_path,
+                progress=1.0,
+                finishedAt=time.time(),
+            )
+            self._persist_pending_ops_locked()
+            return {**{k: v for k, v in op.items() if k != "logs"}, "logs": list(op.get("logs", []))}
+
+    def _rollback_local_transaction(
+        self,
+        home: Path,
+        operation_id: str,
+        *,
+        expected_tier: str | None = None,
+    ) -> tuple[bool, str | None]:
+        """Verify or execute local rollback via target activation journal; never treat absent backups as restored."""
+        op_journal = home / "activation" / "ops" / f"{operation_id}.json"
+        helper = home / "activation" / "helper" / "activation"
+        if not helper.is_file():
+            helper = self.root / "installer" / "activation"
+        if op_journal.is_file() and helper.is_file():
+            try:
+                proc = subprocess.run(
+                    [str(helper), "rollback", operation_id],
+                    capture_output=True,
+                    text=True,
+                    env={**os.environ, "STUDIO98_HOME": str(home)},
+                    timeout=30,
+                )
+            except subprocess.TimeoutExpired:
+                return False, "local rollback timed out"
+            except Exception as exc:
+                return False, f"local rollback error: {exc}"
+            if proc.returncode != 0:
+                return False, (proc.stderr or "").strip() or f"local rollback exited {proc.returncode}"
+            for line in reversed((proc.stdout or "").splitlines()):
+                line = line.strip()
+                if not line.startswith("{"):
+                    continue
+                try:
+                    proof = json.loads(line)
+                except ValueError:
+                    continue
+                if self._verify_terminal_proof(
+                    proof,
+                    operation_id,
+                    set(),
+                    allowed_tx={"restored", "no_prior"},
+                    expected_tier=expected_tier,
+                ):
+                    return True, None
+            return False, "local rollback returned no valid restoration proof"
+        # Standalone non-journaled fallback (only when an explicit predecessor backup directory actually exists).
+        rt = home / "runtime"
+        restored_any = False
+        if rt.is_dir():
+            for comp in ("native", "tts", "whisper", "peer"):
+                prev = rt / f".previous-{comp}"
+                cur = rt / comp
+                if not prev.is_dir():
+                    continue
+                try:
+                    if cur.exists():
+                        failed = rt / f".failed-{comp}-{operation_id[:8]}"
+                        if failed.exists():
+                            shutil.rmtree(failed, ignore_errors=True)
+                        cur.rename(failed)
+                    prev.rename(cur)
+                    restored_any = True
+                except OSError as exc:
+                    return False, f"failed to restore {comp}: {exc}"
+        if restored_any:
+            return True, None
+        return False, "missing local activation journal and verified predecessor backup"
+
+    @staticmethod
+    def _cleanup_local_runtime_backups(home: Path) -> None:
+        rt = home / "runtime"
+        if not rt.is_dir():
+            return
+        for comp in ("native", "tts", "whisper", "peer"):
+            prev = rt / f".previous-{comp}"
+            if prev.is_dir():
+                shutil.rmtree(prev, ignore_errors=True)
 
     def _effective_home(self) -> Path:
         return self.home if self.home is not None else current_home()
@@ -1016,7 +1377,7 @@ class ProvisioningManager:
     def clear_finished_operation(self, host_id: str) -> None:
         with self._lock:
             op = self._ops.get(host_id)
-            if op and not op.get("active"):
+            if op and not op.get("active") and op.get("subState") not in UNCONFIRMED_SUBSTATES:
                 self._ops.pop(host_id, None)
 
     def _update_op(self, host_id: str, *, log_line: str | None = None, **fields) -> None:
@@ -1028,6 +1389,7 @@ class ProvisioningManager:
                 logs.append(log_line)
                 if len(logs) > 80:
                     del logs[:-80]
+            self._persist_pending_ops_locked()
 
     def cancel(self, host_id: str) -> dict:
         with self._lock:
@@ -1110,12 +1472,16 @@ class ProvisioningManager:
         target_repo = VOXTRAL_4BIT_REPO if target_quant == "4bit" else VOXTRAL_6BIT_REPO
         target_rev = VOXTRAL_4BIT_REV if target_quant == "4bit" else VOXTRAL_6BIT_REV
 
+        operation_id = secrets.token_hex(16)
         with self._lock:
             existing = self._ops.get(host_id)
             if existing and existing.get("active"):
                 return {**existing, "logs": list(existing.get("logs", []))}
+            if existing and existing.get("subState") in UNCONFIRMED_SUBSTATES:
+                return {**existing, "logs": list(existing.get("logs", []))}
             self._ops[host_id] = {
                 "hostId": host_id,
+                "operationId": operation_id,
                 "active": True,
                 "cancelling": False,
                 "state": "downloading_models" if low_memory_4bit else "installing",
@@ -1139,6 +1505,11 @@ class ProvisioningManager:
                     else "Starting local runtime installation…"
                 ],
             }
+            try:
+                self._persist_pending_ops_locked()
+            except OSError:
+                self._ops.pop(host_id, None)
+                raise
         self._append_setup_log(
             f"start_local_provision low_memory_4bit={low_memory_4bit} repair={repair} quant={target_quant} rev={target_rev}"
         )
@@ -1147,6 +1518,8 @@ class ProvisioningManager:
             home = self._effective_home()
             env = {k: v for k, v in os.environ.items() if k not in {"HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE"}}
             env["STUDIO98_HOME"] = str(home)
+            env["STUDIO98_TX_ID"] = operation_id
+            env["STUDIO98_TX_TIER"] = target_quant
             if env_overrides:
                 for k, v in env_overrides.items():
                     if v is not None:
@@ -1176,23 +1549,34 @@ class ProvisioningManager:
                     self._procs.pop(host_id, None)
                     was_cancelled = bool(self._ops.get(host_id, {}).get("cancelling"))
                 if was_cancelled:
+                    rb_ok, rb_err = self._rollback_local_transaction(home, operation_id, expected_tier=persisted_quant)
                     self._update_op(
                         host_id,
+                        operationId=operation_id,
                         active=False,
-                        state="installation_required",
-                        phase="cancelled",
-                        message="Setup paused. Partial downloads were saved — click Resume Setup to continue.",
+                        state="installation_required" if rb_ok else "failed",
+                        subState=None if rb_ok else "rollback_unconfirmed",
+                        phase="cancelled" if rb_ok else "failed",
+                        error=None if rb_ok else rb_err,
+                        message=(
+                            "Setup paused. Partial downloads were saved — click Resume Setup to continue."
+                            if rb_ok else f"Setup cancelled; rollback unconfirmed ({rb_err})."
+                        ),
                         finishedAt=time.time(),
                     )
                     return
                 if rc == 20:
                     qual = load_qualification(home / "qualification.json") or {}
+                    rb_ok, rb_err = self._rollback_local_transaction(home, operation_id, expected_tier=persisted_quant)
                     err_msg = qual.get("reason") or "Hardware qualification failed under Studio memory limits."
+                    if not rb_ok:
+                        err_msg = f"{err_msg} (rollback unconfirmed: {rb_err})"
                     self._update_op(
                         host_id,
+                        operationId=operation_id,
                         active=False,
                         state="failed",
-                        subState="qualification_failed",
+                        subState="qualification_failed" if rb_ok else "rollback_unconfirmed",
                         phase="failed",
                         error=err_msg,
                         message=err_msg,
@@ -1203,12 +1587,17 @@ class ProvisioningManager:
                     )
                     return
                 if rc != 0:
+                    rb_ok, rb_err = self._rollback_local_transaction(home, operation_id, expected_tier=persisted_quant)
                     last_logs = (self.get_operation(host_id) or {}).get("logs", [])
                     err_msg = last_logs[-1] if last_logs else f"Installer exited with code {rc}."
+                    if not rb_ok:
+                        err_msg = f"{err_msg} (rollback unconfirmed: {rb_err})"
                     self._update_op(
                         host_id,
+                        operationId=operation_id,
                         active=False,
                         state="failed",
+                        subState=None if rb_ok else "rollback_unconfirmed",
                         phase="failed",
                         error=err_msg,
                         message=err_msg,
@@ -1217,14 +1606,19 @@ class ProvisioningManager:
                     return
 
                 if low_memory_4bit:
-                    verify_4bit = inspect_local_environment(home=home, root=self.root)
+                    verify_4bit = inspect_local_environment(home=home, root=self.root, trial_tx_id=operation_id)
                     if not verify_4bit["summary"]["lowMemory4BitReady"]:
+                        rb_ok, rb_err = self._rollback_local_transaction(home, operation_id, expected_tier=persisted_quant)
                         msg = "Low-Memory 4-bit model download did not pass SHA-256 verification. Retry to resume download."
+                        if not rb_ok:
+                            msg = f"{msg} (rollback unconfirmed: {rb_err})"
                         self._append_setup_log(f"ERROR: {msg}")
                         self._update_op(
                             host_id,
+                            operationId=operation_id,
                             active=False,
                             state="failed",
+                            subState=None if rb_ok else "rollback_unconfirmed",
                             phase="failed",
                             error=msg,
                             message=msg,
@@ -1248,10 +1642,30 @@ class ProvisioningManager:
                         f"4-bit qualification finished passed={res.get('passed')} tier={res.get('quantizationTier')} reason={res.get('reason')}"
                     )
                     if res.get("passed"):
+                        commit_ok, commit_err = self._commit_local_transaction(home, operation_id, expected_tier="4bit")
+                        if not commit_ok:
+                            rb_ok, rb_err = self._rollback_local_transaction(home, operation_id, expected_tier=persisted_quant)
+                            err_msg = f"Local 4-bit commit failed: {commit_err}"
+                            if not rb_ok:
+                                err_msg = f"{err_msg} (rollback unconfirmed: {rb_err})"
+                            self._update_op(
+                                host_id,
+                                operationId=operation_id,
+                                active=False,
+                                state="failed",
+                                subState=None if rb_ok else "rollback_unconfirmed",
+                                phase="failed",
+                                error=err_msg,
+                                message=err_msg,
+                                finishedAt=time.time(),
+                            )
+                            return
                         self._update_op(
                             host_id,
+                            operationId=operation_id,
                             active=False,
                             state="ready",
+                            subState=None,
                             phase="completed",
                             progress=1.0,
                             message=res.get("reason") or "Low-Memory 4-bit qualification passed.",
@@ -1259,12 +1673,16 @@ class ProvisioningManager:
                             finishedAt=time.time(),
                         )
                     else:
+                        rb_ok, rb_err = self._rollback_local_transaction(home, operation_id, expected_tier=persisted_quant)
                         reason = res.get("reason") or "Low-Memory 4-bit qualification failed."
+                        if not rb_ok:
+                            reason = f"{reason} (rollback unconfirmed: {rb_err})"
                         self._update_op(
                             host_id,
+                            operationId=operation_id,
                             active=False,
                             state="failed",
-                            subState="qualification_failed",
+                            subState="qualification_failed" if rb_ok else "rollback_unconfirmed",
                             phase="failed",
                             error=reason,
                             message=reason,
@@ -1492,6 +1910,124 @@ class ProvisioningManager:
         Thread(target=worker, daemon=True).start()
         return self.get_operation(host_id)
 
+    @staticmethod
+    def _verify_terminal_proof(
+        proof: object,
+        operation_id: str,
+        expected_paths: set[str],
+        *,
+        allowed_tx: set[str] | None = None,
+        expected_runtime_sha: str | None = None,
+        expected_markers_sha: str | None = None,
+        expected_archive_sha: str | None = None,
+        expected_tier: str | None = None,
+    ) -> bool:
+        if not isinstance(proof, dict):
+            return False
+        tx = proof.get("tx")
+        if tx not in (allowed_tx or {"restored", "no_prior", "committed"}):
+            return False
+        if proof.get("operationId") != operation_id:
+            return False
+        rt_sha = proof.get("runtimeSha256")
+        mk_sha = proof.get("markersSha256")
+        if not (isinstance(rt_sha, str) and re.fullmatch(r"[0-9a-f]{64}", rt_sha)):
+            return False
+        if not (isinstance(mk_sha, str) and re.fullmatch(r"[0-9a-f]{64}", mk_sha)):
+            return False
+        if expected_runtime_sha and rt_sha != expected_runtime_sha:
+            return False
+        if expected_markers_sha and mk_sha != expected_markers_sha:
+            return False
+        if expected_archive_sha and proof.get("archiveSha256") != expected_archive_sha:
+            return False
+        if expected_tier and proof.get("tier") != expected_tier:
+            return False
+        if tx in {"restored", "committed"} and expected_paths and proof.get("path") not in expected_paths:
+            return False
+        return True
+
+    def reconcile_pending_operation(self, host_entry: dict) -> dict | None:
+        """Query target status-by-ID for an unconfirmed operation on restart/reconnect."""
+        host_id = host_entry["id"]
+        op = self.get_operation(host_id)
+        if not op or op.get("active") or op.get("subState") not in UNCONFIRMED_SUBSTATES:
+            return op
+        operation_id = op.get("operationId")
+        if not operation_id:
+            return op
+        ssh_host = host_entry.get("sshHost")
+        if not ssh_host:
+            return op
+        ssh_cfg = host_entry.get("sshConfigPath")
+        remote_home = host_entry.get("remoteHome") or ""
+        cmd = ["/usr/bin/ssh"]
+        if ssh_cfg:
+            cmd += ["-F", str(ssh_cfg)]
+        cmd += [
+            "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+            "-o", "ClearAllForwardings=yes", "-o", "ConnectTimeout=10",
+            "--", ssh_host,
+        ]
+        env_prefix = f"export STUDIO98_HOME={shlex.quote(remote_home)} && " if remote_home else ""
+        status_script = (
+            "set -euo pipefail; "
+            f"STUDIO98_TX_ACTION=status STUDIO98_TX_ID={shlex.quote(operation_id)}; "
+            'data="${STUDIO98_HOME:-$HOME/Library/Application Support/Studio98 Public}"; '
+            'helper="$data/activation/helper/activation"; '
+            f'if [ -x "$helper" ]; then exec "$helper" status {shlex.quote(operation_id)}; fi; '
+            'exit 1'
+        )
+        try:
+            proc = subprocess.run([*cmd, env_prefix + status_script], capture_output=True, text=True, timeout=20)
+        except Exception:
+            return op
+        if proc.returncode != 0:
+            return op
+        expected_paths = {p for p in (op.get("priorBackendPath"), op.get("deployedPath"), host_entry.get("backendPath")) if p}
+        for line in reversed((proc.stdout or "").splitlines()):
+            line = line.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                proof = json.loads(line)
+            except ValueError:
+                continue
+            if self._verify_terminal_proof(
+                proof,
+                operation_id,
+                expected_paths,
+                expected_runtime_sha=op.get("priorRuntimeSha256") if proof.get("tx") in {"restored", "no_prior"} else None,
+                expected_markers_sha=op.get("priorMarkersSha256") if proof.get("tx") in {"restored", "no_prior"} else None,
+                expected_archive_sha=op.get("expectedArchiveSha256") if proof.get("tx") == "committed" else None,
+                expected_tier=op.get("requestedTier") if proof.get("tx") == "committed" else None,
+            ):
+                tx = proof["tx"]
+                if tx in {"restored", "no_prior"}:
+                    self._update_op(
+                        host_id,
+                        operationId=operation_id,
+                        active=False,
+                        state="failed",
+                        subState=None,
+                        phase="failed",
+                        reconciledOutcome=tx,
+                        finishedAt=time.time(),
+                    )
+                elif tx == "committed":
+                    self._update_op(
+                        host_id,
+                        operationId=operation_id,
+                        active=False,
+                        state="ready",
+                        subState="publication_unconfirmed",
+                        phase="committed",
+                        deployedPath=proof.get("path"),
+                        reconciledOutcome="committed",
+                    )
+                return self.get_operation(host_id)
+        return op
+
     def start_remote_provision(
         self,
         host_entry: dict,
@@ -1504,23 +2040,35 @@ class ProvisioningManager:
         ssh_host = host_entry["sshHost"]
         ssh_cfg = host_entry.get("sshConfigPath")
         remote_home = host_entry.get("remoteHome") or ""
+        operation_id = secrets.token_hex(16)
+        prior_backend_path = host_entry.get("backendPath")
 
         with self._lock:
             existing = self._ops.get(host_id)
             if existing and existing.get("active"):
                 return {**existing, "logs": list(existing.get("logs", []))}
+            if existing and existing.get("subState") in UNCONFIRMED_SUBSTATES:
+                return {**existing, "logs": list(existing.get("logs", []))}
             self._ops[host_id] = {
                 "hostId": host_id,
+                "operationId": operation_id,
+                "priorBackendPath": prior_backend_path,
                 "active": True,
                 "cancelling": False,
                 "state": "connecting",
-                "phase": "connecting",
+                "phase": "prepared",
                 "message": f"Connecting to {host_entry.get('label') or ssh_host}…",
                 "progress": 0.05,
                 "error": None,
                 "startedAt": time.time(),
                 "logs": [f"Connecting over OpenSSH to {ssh_host}…"],
             }
+            try:
+                # Durable controller intent is a mandatory precondition before any remote mutation.
+                self._persist_pending_ops_locked()
+            except OSError:
+                self._ops.pop(host_id, None)
+                raise
 
         def ssh_base_cmd() -> list[str]:
             cmd = ["/usr/bin/ssh"]
@@ -1539,7 +2087,7 @@ class ProvisioningManager:
             ]
             return cmd
 
-        def remote_env_prefix() -> str:
+        def remote_env_prefix(extra: dict[str, str] | None = None) -> str:
             exports = []
             if remote_home:
                 exports.append(f"STUDIO98_HOME={shlex.quote(remote_home)}")
@@ -1547,94 +2095,119 @@ class ProvisioningManager:
                 for k, v in remote_env_overrides.items():
                     if v is not None and re.fullmatch(r"[A-Z0-9_]+", str(k)):
                         exports.append(f"{k}={shlex.quote(str(v))}")
+            if extra:
+                for k, v in extra.items():
+                    if v is not None and re.fullmatch(r"[A-Z0-9_]+", str(k)):
+                        exports.append(f"{k}={shlex.quote(str(v))}")
             return ("export " + " ".join(exports) + " && ") if exports else ""
 
         def worker():
-            try:
-                # 1. Deploy versioned managed backend tarball atomically
-                self._update_op(
-                    host_id,
-                    state="installing",
-                    phase="installing",
-                    progress=0.1,
-                    message=f"Deploying managed Studio 98 {RELEASE_VERSION} backend package…",
-                    log_line=f"Packaging and deploying {RELEASE_VERSION} backend archive…",
-                )
-                tgz_bytes, tgz_sha = build_backend_archive(self.root)
-                deploy_script = (self.root / "installer/remote-deploy").read_text(encoding="utf-8")
-                deploy_remote_cmd = (
-                    remote_env_prefix()
-                    + f"/bin/bash -c {shlex.quote(deploy_script)} studio98 {shlex.quote(tgz_sha)}"
-                )
-                deploy_proc = subprocess.run(
-                    [*ssh_base_cmd(), deploy_remote_cmd],
-                    input=tgz_bytes,
-                    capture_output=True,
-                    timeout=180,
-                )
-                if deploy_proc.returncode != 0:
-                    err = deploy_proc.stderr.decode("utf-8", errors="replace").strip()
-                    raise RuntimeError(f"Remote backend deployment failed: {err[:240] or deploy_proc.returncode}")
-                out_lines = deploy_proc.stdout.decode("utf-8", errors="replace").splitlines()
-                path_line = next((ln for ln in reversed(out_lines) if ln.startswith("STUDIO98_PATH=")), None)
-                if not path_line:
-                    raise RuntimeError("Remote Mac did not confirm the deployed backend directory.")
-                deployed_path = path_line[len("STUDIO98_PATH="):].strip()
-                if not deployed_path.startswith("/") or any(ord(c) < 32 for c in deployed_path):
-                    raise RuntimeError("Remote Mac returned an invalid backend path.")
+            deployed_path = None
+            committed = False
+            commit_sent = False
+            stage_started = False
+            prior_runtime_sha = None
+            prior_markers_sha = None
 
-                # 2. Run idempotent/resumable remote setup
-                repair_flag = " --repair" if repair else ""
-                setup_remote_cmd = (
-                    remote_env_prefix()
-                    + f"cd -- {shlex.quote(deployed_path)} && ./installer/setup local --accept-licenses{repair_flag}"
+            def _safe_update_op(**fields):
+                try:
+                    self._update_op(host_id, **fields)
+                except OSError:
+                    with self._lock:
+                        cur = self._ops.setdefault(host_id, {"hostId": host_id, "logs": []})
+                        cur.update({k: v for k, v in fields.items() if k != "log_line"})
+
+            def query_remote_status() -> tuple[str | None, dict | None, str | None]:
+                expected_paths = {p for p in (prior_backend_path, deployed_path) if p}
+                status_script = (
+                    "set -euo pipefail; "
+                    f"STUDIO98_TX_ACTION=status STUDIO98_TX_ID={shlex.quote(operation_id)}; "
+                    'data="${STUDIO98_HOME:-$HOME/Library/Application Support/Studio98 Public}"; '
+                    'helper="$data/activation/helper/activation"; '
+                    f'if [ -x "$helper" ]; then exec "$helper" status {shlex.quote(operation_id)}; fi; '
+                    'exit 1'
                 )
-                proc = subprocess.Popen(
-                    [*ssh_base_cmd(), setup_remote_cmd],
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                    start_new_session=True,
-                )
-                with self._lock:
-                    self._procs[host_id] = proc
-                assert proc.stdout is not None
-                for raw in proc.stdout:
-                    self._consume_installer_line(host_id, raw)
-                rc = proc.wait()
-                with self._lock:
-                    self._procs.pop(host_id, None)
-                    was_cancelled = bool(self._ops.get(host_id, {}).get("cancelling"))
-                if was_cancelled:
-                    self._update_op(
-                        host_id,
-                        active=False,
-                        state="installation_required",
-                        phase="cancelled",
-                        message="Remote provisioning paused. Completed downloads remain cached on the remote Mac.",
-                        deployedPath=deployed_path,
-                        finishedAt=time.time(),
+                try:
+                    proc = subprocess.run(
+                        [*ssh_base_cmd(), remote_env_prefix() + status_script],
+                        capture_output=True,
+                        text=True,
+                        timeout=20,
                     )
-                    if on_deployed:
-                        on_deployed(deployed_path, "installation_required", None)
-                    return
-                if rc != 0:
-                    last_logs = (self.get_operation(host_id) or {}).get("logs", [])
-                    err_msg = last_logs[-1] if last_logs else f"Remote setup exited with status {rc}."
-                    raise RuntimeError(err_msg)
+                except subprocess.TimeoutExpired:
+                    return None, None, "status timed out"
+                except Exception as st_exc:
+                    return None, None, f"status error: {st_exc}"
+                if proc.returncode != 0:
+                    return None, None, f"status exited with {proc.returncode}"
+                for line in reversed((proc.stdout or "").splitlines()):
+                    line = line.strip()
+                    if not line.startswith("{"):
+                        continue
+                    try:
+                        proof = json.loads(line)
+                    except ValueError:
+                        continue
+                    if self._verify_terminal_proof(
+                        proof,
+                        operation_id,
+                        expected_paths,
+                        expected_runtime_sha=prior_runtime_sha if proof.get("tx") in {"restored", "no_prior"} else None,
+                        expected_markers_sha=prior_markers_sha if proof.get("tx") in {"restored", "no_prior"} else None,
+                    ):
+                        return proof["tx"], proof, None
+                return None, None, "status returned no valid terminal proof"
 
-                # 3. Validate remote RPC health & version compatibility
-                self._update_op(
-                    host_id,
-                    state="validating",
-                    phase="validating",
-                    progress=0.95,
-                    message="Validating remote backend version and Voxtral readiness…",
-                    log_line="Validating remote RPC health…",
+            def rollback_remote_deploy() -> tuple[bool, str | None]:
+                if not deployed_path or committed:
+                    return True, None
+                expected_paths = {p for p in (prior_backend_path, deployed_path) if p}
+                rollback_script = (
+                    "set -euo pipefail; "
+                    f"STUDIO98_TX_ACTION=rollback STUDIO98_TX_ID={shlex.quote(operation_id)}; "
+                    'data="${STUDIO98_HOME:-$HOME/Library/Application Support/Studio98 Public}"; '
+                    'helper="$data/activation/helper/activation"; '
+                    f'if [ -x "$helper" ]; then exec "$helper" rollback {shlex.quote(operation_id)}; fi; '
+                    f'echo "Missing target activation helper or journal for {operation_id}; refusing blind rollback." >&2; '
+                    'exit 1'
                 )
+                try:
+                    proc = subprocess.run(
+                        [*ssh_base_cmd(), remote_env_prefix() + rollback_script],
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                    )
+                except subprocess.TimeoutExpired:
+                    return False, "rollback timed out"
+                except Exception as rb_exc:
+                    return False, f"rollback command error: {rb_exc}"
+                if proc.returncode != 0:
+                    return False, f"rollback exited with status {proc.returncode}"
+                for line in reversed((proc.stdout or "").splitlines()):
+                    line = line.strip()
+                    if not line.startswith("{"):
+                        continue
+                    try:
+                        proof = json.loads(line)
+                    except ValueError:
+                        continue
+                    if self._verify_terminal_proof(
+                        proof,
+                        operation_id,
+                        expected_paths,
+                        allowed_tx={"restored", "no_prior"},
+                        expected_runtime_sha=prior_runtime_sha,
+                        expected_markers_sha=prior_markers_sha,
+                    ):
+                        return True, None
+                return False, "rollback returned no valid restoration proof"
+
+            def validate_remote_health(target_path: str, *, trial: bool = False) -> None:
+                extra_env = {"STUDIO98_TRIAL_TX_ID": operation_id} if trial else None
                 health_cmd = (
-                    remote_env_prefix()
-                    + f"cd -- {shlex.quote(deployed_path)} && printf '%s\\n' '{{\"op\":\"health\"}}' | ./installer/studio rpc"
+                    remote_env_prefix(extra_env)
+                    + f"cd -- {shlex.quote(target_path)} && printf '%s\\n' '{{\"op\":\"health\"}}' | ./installer/studio rpc"
                 )
                 health_proc = subprocess.run(
                     [*ssh_base_cmd(), health_cmd],
@@ -1649,17 +2222,259 @@ class ProvisioningManager:
                 if not json_lines:
                     raise RuntimeError("Remote backend returned an empty RPC health response.")
                 health = json.loads(json_lines[-1])
-                if health.get("version") != RELEASE_VERSION or health.get("engine") != "voxtral-tts-mlx":
+                from studio98.version import ENGINE_ID, evaluate_backend_compatibility
+                caps = health.get("capabilities") if isinstance(health.get("capabilities"), dict) else {}
+                if "protocolVersion" not in caps and "protocolVersion" in health:
+                    caps = {**caps, "protocolVersion": health.get("protocolVersion")}
+                compat = evaluate_backend_compatibility(
+                    health.get("version"),
+                    backend_path=target_path,
+                    capabilities=caps,
+                )
+                if not compat["compatible"] or health.get("version") != RELEASE_VERSION or health.get("engine") != ENGINE_ID:
                     raise RuntimeError(
-                        f"Remote backend version mismatch after deploy (got {health.get('version')}, expected {RELEASE_VERSION})."
+                        compat.get("reason")
+                        or f"Remote backend version mismatch after deploy (got {health.get('version')}, expected {RELEASE_VERSION})."
                     )
+                readiness = health.get("readiness") if isinstance(health.get("readiness"), dict) else None
+                if health.get("ready") is not True or readiness is None or readiness.get("ready") is not True:
+                    raise RuntimeError("Remote backend did not report positive readiness verdict after setup and qualification.")
+
+            try:
+                # 1. Stage versioned managed backend tarball
+                _safe_update_op(
+                    operationId=operation_id,
+                    state="installing",
+                    phase="installing",
+                    progress=0.1,
+                    message=f"Deploying managed Studio 98 {RELEASE_VERSION} backend package…",
+                    log_line=f"Packaging and deploying {RELEASE_VERSION} backend archive…",
+                )
+                tgz_bytes, tgz_sha = build_backend_archive(self.root)
+                _safe_update_op(expectedArchiveSha256=tgz_sha)
+                deploy_script = (self.root / "installer/remote-deploy").read_text(encoding="utf-8")
+                deploy_remote_cmd = (
+                    remote_env_prefix({"STUDIO98_TX_ID": operation_id})
+                    + f"/bin/bash -c {shlex.quote(deploy_script)} studio98 {shlex.quote(tgz_sha)}"
+                )
+                stage_started = True
+                try:
+                    deploy_proc = subprocess.run(
+                        [*ssh_base_cmd(), deploy_remote_cmd],
+                        input=tgz_bytes,
+                        capture_output=True,
+                        timeout=180,
+                    )
+                except subprocess.TimeoutExpired as exc:
+                    err_text = f"Remote backend staging timed out before reply: {exc}"
+                    if on_deployed:
+                        try:
+                            on_deployed(None, "failed", err_text)
+                        except Exception:
+                            pass
+                    _safe_update_op(
+                        operationId=operation_id,
+                        active=False,
+                        state="failed",
+                        subState="stage_unconfirmed",
+                        phase="failed",
+                        error=err_text,
+                        message=err_text,
+                        finishedAt=time.time(),
+                        log_line=f"Error: {err_text}",
+                    )
+                    return
+                if deploy_proc.returncode != 0:
+                    err = deploy_proc.stderr.decode("utf-8", errors="replace").strip()
+                    raise RuntimeError(f"Remote backend deployment failed: {err[:240] or deploy_proc.returncode}")
+                out_lines = deploy_proc.stdout.decode("utf-8", errors="replace").splitlines()
+                path_line = next((ln for ln in reversed(out_lines) if ln.startswith("STUDIO98_PATH=")), None)
+                if not path_line:
+                    raise RuntimeError("Remote Mac did not confirm the deployed backend directory.")
+                deployed_path = path_line[len("STUDIO98_PATH="):].strip()
+                if not deployed_path.startswith("/") or any(ord(c) < 32 for c in deployed_path):
+                    raise RuntimeError("Remote Mac returned an invalid backend path.")
+
+                # 2. Run idempotent/resumable remote setup with target-owned trial handshake
+                repair_flag = " --repair" if repair else ""
+                tx_env = {
+                    "STUDIO98_TX_ID": operation_id,
+                    "STUDIO98_TX_MANAGED": "1",
+                    "STUDIO98_TX_ARCHIVE_SHA": tgz_sha,
+                    **({"STUDIO98_TX_PRIOR_PATH": prior_backend_path} if prior_backend_path else {}),
+                }
+                setup_remote_cmd = (
+                    remote_env_prefix(tx_env)
+                    + f"cd -- {shlex.quote(deployed_path)} && ./installer/setup local --accept-licenses{repair_flag}"
+                )
+                proc = subprocess.Popen(
+                    [*ssh_base_cmd(), setup_remote_cmd],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    start_new_session=True,
+                )
+                with self._lock:
+                    self._procs[host_id] = proc
+                assert proc.stdout is not None
+                trial_ready_seen = False
+                committed_proof_seen = False
+                restored_proof_seen = False
+                health_error = None
+                expected_paths = {p for p in (prior_backend_path, deployed_path) if p}
+                for raw in proc.stdout:
+                    stripped = raw.strip()
+                    if stripped.startswith("{"):
+                        try:
+                            evt = json.loads(stripped)
+                        except ValueError:
+                            evt = None
+                        if isinstance(evt, dict) and evt.get("tx"):
+                            tx_kind = evt.get("tx")
+                            if tx_kind == "trial_started" and evt.get("operationId") == operation_id:
+                                prior_runtime_sha = evt.get("priorRuntimeSha256")
+                                prior_markers_sha = evt.get("priorMarkersSha256")
+                                _safe_update_op(
+                                    priorRuntimeSha256=prior_runtime_sha,
+                                    priorMarkersSha256=prior_markers_sha,
+                                )
+                                continue
+                            if tx_kind == "trial_ready" and evt.get("operationId") == operation_id:
+                                trial_ready_seen = True
+                                _safe_update_op(
+                                    operationId=operation_id,
+                                    state="validating",
+                                    phase="validating",
+                                    progress=0.95,
+                                    message="Validating remote backend version and Voxtral readiness…",
+                                    log_line="Validating remote private trial RPC health…",
+                                )
+                                with self._lock:
+                                    was_cancelled_now = bool(self._ops.get(host_id, {}).get("cancelling"))
+                                if not was_cancelled_now:
+                                    try:
+                                        validate_remote_health(deployed_path, trial=True)
+                                    except Exception as h_exc:
+                                        health_error = h_exc
+                                if getattr(proc, "stdin", None) is not None:
+                                    if health_error is None and not was_cancelled_now:
+                                        commit_sent = True
+                                        proc.stdin.write(f"commit {operation_id}\n")
+                                    else:
+                                        proc.stdin.write(f"rollback {operation_id}\n")
+                                    proc.stdin.flush()
+                                    proc.stdin.close()
+                                continue
+                            if tx_kind == "committed" and self._verify_terminal_proof(
+                                evt,
+                                operation_id,
+                                expected_paths,
+                                allowed_tx={"committed"},
+                                expected_archive_sha=tgz_sha,
+                            ):
+                                committed_proof_seen = True
+                                continue
+                            if tx_kind in {"restored", "no_prior"} and self._verify_terminal_proof(
+                                evt,
+                                operation_id,
+                                expected_paths,
+                                allowed_tx={"restored", "no_prior"},
+                                expected_runtime_sha=prior_runtime_sha,
+                                expected_markers_sha=prior_markers_sha,
+                            ):
+                                restored_proof_seen = True
+                                continue
+                    self._consume_installer_line(host_id, raw)
+                rc = proc.wait()
+                with self._lock:
+                    self._procs.pop(host_id, None)
+                    was_cancelled = bool(self._ops.get(host_id, {}).get("cancelling"))
+                if commit_sent:
+                    if committed_proof_seen and rc == 0:
+                        committed = True
+                    else:
+                        # Uncertain commit: query target status before taking any recovery action.
+                        st_tx, _, st_err = query_remote_status()
+                        if st_tx == "committed":
+                            committed = True
+                        else:
+                            err_text = f"Commit decision sent but target acknowledgement was lost ({st_err or rc})."
+                            _safe_update_op(
+                                operationId=operation_id,
+                                active=False,
+                                state="failed",
+                                subState="activation_unconfirmed",
+                                phase="failed",
+                                deployedPath=deployed_path,
+                                error=err_text,
+                                message=err_text,
+                                finishedAt=time.time(),
+                                log_line=f"Error: {err_text}",
+                            )
+                            return
+                else:
+                    if was_cancelled:
+                        rb_ok, rb_err = (True, None) if restored_proof_seen else rollback_remote_deploy()
+                        _safe_update_op(
+                            operationId=operation_id,
+                            active=False,
+                            state="installation_required" if rb_ok else "failed",
+                            subState=None if rb_ok else "rollback_unconfirmed",
+                            phase="cancelled" if rb_ok else "failed",
+                            error=None if rb_ok else f"Provisioning cancelled ({rb_err}).",
+                            message=(
+                                "Remote provisioning paused. Completed downloads remain cached on the remote Mac."
+                                if rb_ok
+                                else f"Remote provisioning cancelled, but rollback could not be confirmed ({rb_err})."
+                            ),
+                            finishedAt=time.time(),
+                        )
+                        if on_deployed:
+                            on_deployed(None, "installation_required" if rb_ok else "failed", rb_err)
+                        return
+                    if health_error is not None:
+                        raise health_error
+                    if rc != 0:
+                        last_logs = (self.get_operation(host_id) or {}).get("logs", [])
+                        err_msg = last_logs[-1] if last_logs else f"Remote setup exited with status {rc}."
+                        raise RuntimeError(err_msg)
+                    if not trial_ready_seen:
+                        # Standalone/non-managed fallback: validate health explicitly before commit.
+                        _safe_update_op(
+                            operationId=operation_id,
+                            state="validating",
+                            phase="validating",
+                            progress=0.95,
+                            message="Validating remote backend version and Voxtral readiness…",
+                            log_line="Validating remote RPC health…",
+                        )
+                        validate_remote_health(deployed_path, trial=False)
+                        committed = True
 
                 if on_deployed:
-                    on_deployed(deployed_path, "ready", RELEASE_VERSION)
-                self._update_op(
-                    host_id,
+                    try:
+                        on_deployed(deployed_path, "ready", RELEASE_VERSION)
+                    except Exception as pub_exc:
+                        err_text = f"Target committed at {deployed_path}, but controller registry publication failed: {pub_exc}"
+                        _safe_update_op(
+                            operationId=operation_id,
+                            active=False,
+                            state="failed",
+                            subState="publication_unconfirmed",
+                            phase="failed",
+                            deployedPath=deployed_path,
+                            error=err_text,
+                            message=err_text,
+                            finishedAt=time.time(),
+                            log_line=f"Error: {err_text}",
+                        )
+                        return
+                _safe_update_op(
+                    operationId=operation_id,
                     active=False,
                     state="ready",
+                    subState=None,
                     phase="completed",
                     progress=1.0,
                     deployedPath=deployed_path,
@@ -1668,22 +2483,28 @@ class ProvisioningManager:
                     log_line=f"Remote host verified Ready at {deployed_path}.",
                 )
             except Exception as exc:
+                rb_ok, rb_err = rollback_remote_deploy()
                 with self._lock:
                     self._procs.pop(host_id, None)
+                err_text = str(exc) if rb_ok else f"{exc} (rollback unconfirmed: {rb_err})"
+                sub_state = None if rb_ok else "rollback_unconfirmed"
+                if stage_started and not deployed_path:
+                    sub_state = "stage_unconfirmed"
                 if on_deployed:
                     try:
-                        on_deployed(None, "failed", str(exc))
+                        on_deployed(None, "failed", err_text)
                     except Exception:
                         pass
-                self._update_op(
-                    host_id,
+                _safe_update_op(
+                    operationId=operation_id,
                     active=False,
                     state="failed",
+                    subState=sub_state,
                     phase="failed",
-                    error=str(exc),
-                    message=str(exc),
+                    error=err_text,
+                    message=err_text,
                     finishedAt=time.time(),
-                    log_line=f"Error: {exc}",
+                    log_line=f"Error: {err_text}",
                 )
 
         Thread(target=worker, daemon=True).start()

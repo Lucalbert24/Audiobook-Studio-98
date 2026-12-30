@@ -7,9 +7,11 @@ import { GENERATED_ASSETS } from '../assets/artwork.js';
 
 export const DESKTOP_WALLPAPERS = [
   { id: 'grid', name: 'Vaporwave Grid (Default)', description: 'Theme-matched pastel gradient with subtle perspective grid' },
-  { id: 'paradise', name: 'Digital Paradise (1998)', description: 'Nano Banana 3 marble colonnade & twilight ocean', asset: GENERATED_ASSETS.splashBg },
-  { id: 'mallsoft', name: 'Crystal Plaza Atrium', description: 'Nano Banana 3 35mm empty mall architectural photograph', asset: GENERATED_ASSETS.mallAtrium },
-  { id: 'hifi', name: 'Japanese Hi-Fi Studio', description: 'Nano Banana 3 brushed-aluminum deck & linen book on marble', asset: GENERATED_ASSETS.aboutStudio },
+  { id: 'wp-retro-cgi', name: 'Retro CGI Horizon (1998)', description: '1990s raytraced architectural vista & chrome spheres', asset: GENERATED_ASSETS.wp02RetroCgi },
+  { id: 'wp-retrocgi-poster', name: 'IMC Retro CGI Poster', description: 'Branded 1998 Imaginary Multimedia raytraced poster wallpaper', asset: GENERATED_ASSETS.wp08RetroCgiPoster },
+  { id: 'wp-city-pop', name: 'Tokyo City Pop Twilight', description: 'Pastel twilight skyline & Japanese editorial atmosphere', asset: GENERATED_ASSETS.wp03CityPop },
+  { id: 'wp-translucent-y2k', name: 'Translucent Y2K Acrylic', description: 'Frosted pearlescent hardware & translucent polycarbonate aesthetic', asset: GENERATED_ASSETS.wp05TranslucentY2k },
+  { id: 'wp-surreal-dream', name: 'Surreal Dreamscape', description: 'Contemplative pastel clouds & impossible classical geometry', asset: GENERATED_ASSETS.wp06SurrealDream },
   { id: 'teal98', name: 'Classic 98 Teal', description: 'Authentic quiet 1998 desktop solid teal' },
 ];
 

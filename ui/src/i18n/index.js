@@ -36,7 +36,7 @@ export function loadLocalInterfacePreference() {
     if (saved && SUPPORTED_LOCALES.includes(saved)) {
       return {
         interfaceLocale: saved,
-        languageSelected: confirmed || true,
+        languageSelected: confirmed,
       };
     }
   } catch {

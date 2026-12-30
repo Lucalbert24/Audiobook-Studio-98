@@ -33,12 +33,30 @@ def contiguous_deletions(ops):
 def comparisons(row, transcript):
     from rapidfuzz.distance import Levenshtein
 
-    count, edits = edit_counts(row["text"], transcript)
+    norm_meta = row.get("normalizer")
+    spoken_ref = row.get("spoken_text") if norm_meta else None
+    ref_text = spoken_ref or row["text"]
+    hyp_for_score = transcript
+    if norm_meta is not None:
+        # Symmetric ASR normalization: Whisper/Qwen3-ASR emit ITN written forms
+        # ($12.50, 12 marzo 2025, 14.30, IV) for spoken words. Applying Normalizer V2
+        # symmetrically aligns spoken forms without weakening numeric/semantic fidelity.
+        from studio98.normalizer_v2 import compile_for_narration_v2
+        lang = norm_meta.get("config", {}).get("language", "it")
+        hyp_for_score = compile_for_narration_v2(transcript, lang)["spoken_representation"] or transcript
+    count, edits = edit_counts(ref_text, hyp_for_score)
     aliases = {"eleven": "11", "7": "seven"}
-    left = [aliases.get(word, word) for word in tokens(row["text"])]
-    right = [aliases.get(word, word) for word in tokens(transcript)]
-    return {**count, "edit_ops": edits, "multiword_deletions": contiguous_deletions(edits),
-            "numeric_sensitivity_edits": Levenshtein.distance(left, right)}
+    left = [aliases.get(word, word) for word in tokens(ref_text)]
+    right = [aliases.get(word, word) for word in tokens(hyp_for_score)]
+    result = {**count, "edit_ops": edits, "multiword_deletions": contiguous_deletions(edits),
+              "numeric_sensitivity_edits": Levenshtein.distance(left, right)}
+    if norm_meta is not None:
+        from studio98.equivalence import source_semantic_guard
+        lang = norm_meta.get("config", {}).get("language", "it")
+        result["source_guard"] = source_semantic_guard(
+            row["text"], ref_text, transcript, language=lang, symmetric_hypothesis=hyp_for_score
+        )
+    return result
 
 
 def score_inputs(directory, manifest, suspicious):

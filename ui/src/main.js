@@ -24,6 +24,7 @@ import {
   renderMonogramSvg,
 } from './assets/artwork.js';
 import { ORACLE_MESSAGES } from './data/oracleLines.js';
+import { createOracleDeck } from './data/oracleDeck.js';
 import {
   RECYCLE_BIN_ITEMS,
   VIRTUAL_FILES,
@@ -37,8 +38,15 @@ import {
   renderDesktopPixelIcon,
 } from './components/desktop.js';
 import { DREAM_SCENES, DreamModeRenderer } from './components/dreamMode.js';
+import { createRegionPatcher } from './utils/domPatch.js';
+import {
+  applyAdaptiveWindowLayout,
+  computeAdaptiveWindowLayout,
+} from './utils/windowLayout.js';
 import {
   MEDIA_FORMATS,
+  getMediaCanvasDimensions,
+  getMediaEditions,
   exportCanvasAsPng,
   renderPhysicalMediaCanvas,
 } from './components/physicalMedia.js';
@@ -207,7 +215,9 @@ const state = {
   jobLogs: [],
   logsExpanded: false,
   dreamModeOpen: false,
-  dreamScene: 'ocean',
+  dreamScene: DREAM_SCENES[0].id,
+  mallWing: 'wing-a',
+  mediaEditionsByFormat: {},
   autoCloseCountdown: null,
 
   // Modals & Virtual Desktop Windows
@@ -219,13 +229,17 @@ const state = {
   mediaFormat: 'jewel-case',
   archiveDocId: 'memo-98-04',
   oracleMessage: null,
-  oracleIndex: 0,
+  oracleEntryNumber: 0,
   visitorCount: Number(localStorage.getItem('as98_visitors') || 1998),
   guestbook: [
     { name: 'K. Watanabe', date: '1998-09-12', message: 'Welcome to our new digital narration homepage.' },
     { name: 'M. Rossi', date: '1998-10-04', message: 'Italian prosody sounds remarkably calm on my workstation.' },
   ],
 };
+
+// Session-scoped deterministic Oracle deck seeded once at application launch (Unix ms)
+const ORACLE_SESSION_SEED = Date.now();
+const oracleDeck = createOracleDeck(ORACLE_MESSAGES, ORACLE_SESSION_SEED);
 
 let dreamRenderer = null;
 let autoCloseTimer = null;
@@ -550,8 +564,9 @@ function convertEligibility() {
     return { ok: false, reason: t('elig.controllerOffline'), resolution: t('elig.controllerOfflineRes') };
   }
   const selHost = getSelectedHost();
-  if (!selHost.readyForConversion && selHost.state !== 'ready') {
-    const readyAlt = getEffectiveHostList().find((h) => h.id !== selHost.id && (h.readyForConversion || h.state === 'ready'));
+  const hostReady = selHost.readyForConversion === true && (state.health.hostId !== selHost.id || state.health.ready === true);
+  if (!hostReady) {
+    const readyAlt = getEffectiveHostList().find((h) => h.id !== selHost.id && h.readyForConversion === true);
     const hostLbl = translateHostLabel(state.interfaceLocale, selHost);
     const stLbl = translateHostState(state.interfaceLocale, selHost.state, selHost.stateLabel || 'not ready');
     const nextLbl = translateNextActionLabel(state.interfaceLocale, selHost.nextStep, RELEASE_VERSION);
@@ -1006,7 +1021,7 @@ function renderVoiceLibraryTab() {
     <fieldset class="win98-group" style="margin-bottom:9px;">
       <legend>${escapeHtml(t('voiceLib.title'))}</legend>
       <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
-        <div style="font-size:11px;color:var(--text-muted);flex:1;min-width:220px;">${escapeHtml(t('voiceLib.intro'))}</div>
+        <div class="voice-lib-intro">${escapeHtml(t('voiceLib.intro'))}</div>
         <span class="badge-tag ok">${escapeHtml(t('voiceLib.instantReadyBadge'))}</span>
       </div>
 
@@ -1062,7 +1077,7 @@ function renderVoiceLibraryTab() {
           <button type="button" class="win98-btn sm voice-passage-lang-btn ${passageLang === 'en' ? 'primary' : ''}" data-passage-lang="en">EN — English</button>
         </div>
       </div>
-      <div class="win98-inset" style="max-height:155px;overflow-y:auto;padding:8px 10px;background:#ffffff;color:#1b1a26;font-size:11.5px;line-height:1.5;white-space:pre-wrap;">${escapeHtml(passage.text)}</div>
+      <div class="win98-inset voice-passage-body"><div class="voice-passage-inner">${escapeHtml(passage.text)}</div></div>
     </fieldset>` : ''}
 
     <div class="win98-inset" style="padding:7px 9px;font-size:10.5px;color:var(--text-muted);line-height:1.45;">
@@ -1324,24 +1339,24 @@ function renderMainTabContent() {
           state.bookLoaded
             ? `
           <div class="book-showcase-card">
-            <div class="book-cover-frame" style="background:linear-gradient(155deg, ${state.bookCoverPalette[0]} 0%, ${state.bookCoverPalette[1]} 100%);" title="Selected book cover preview">
+            <div class="book-cover-frame" style="background:linear-gradient(155deg, ${state.bookCoverPalette[0]} 0%, ${state.bookCoverPalette[1]} 100%);" title="${escapeHtml(`${state.bookTitle || t('book.untitled')} — ${state.bookAuthor || t('book.unknownAuthor')}`)}">
               ${state.bookAnalysis?.coverUrl
                 ? `<img src="${escapeHtml(state.bookAnalysis.coverUrl)}" alt="Cover for ${escapeHtml(state.bookTitle)}" style="width:100%;height:100%;object-fit:contain;">`
                 : `<div style="font-family:var(--font-mono);font-size:9px;opacity:0.86;letter-spacing:0.6px;">${escapeHtml(state.bookFormat)}</div>
-              <div class="book-cover-title">${escapeHtml(state.bookTitle || t('book.untitled'))}</div>
-              <div class="book-cover-author">${escapeHtml(state.bookAuthor || t('book.unknownAuthor'))}</div>`}
+              <div class="book-cover-title" title="${escapeHtml(state.bookTitle || t('book.untitled'))}">${escapeHtml(state.bookTitle || t('book.untitled'))}</div>
+              <div class="book-cover-author" title="${escapeHtml(state.bookAuthor || t('book.unknownAuthor'))}">${escapeHtml(state.bookAuthor || t('book.unknownAuthor'))}</div>`}
             </div>
 
             <div class="book-meta-column">
               <div class="book-meta-header">
-                <div style="min-width:0;">
-                  <div>
-                    <span class="badge-tag">${escapeHtml(state.bookFormat)}</span>
-                    <strong>${escapeHtml(state.selectedFile?.name || state.bookTitle)}</strong>
+                <div style="min-width:0;flex:1;">
+                  <div class="book-meta-title-row">
+                    <span class="badge-tag" style="flex-shrink:0;">${escapeHtml(state.bookFormat)}</span>
+                    <strong id="book-meta-filename" class="book-meta-filename" title="${escapeHtml(state.selectedFile?.name || state.bookTitle)}">${escapeHtml(state.selectedFile?.name || state.bookTitle)}</strong>
                   </div>
-                  <div role="status" style="font-size:11px;color:var(--text-muted);margin-top:2px;">
+                  <div id="book-meta-output-row" class="book-meta-output-row" role="status" title="${escapeHtml(received ? `~/Desktop/${safeSlug(state.bookTitle)}.m4b` : chapterSummary)}">
                     ${escapeHtml(chapterSummary)}
-                    ${received ? ` • Output: <code>~/Desktop/${safeSlug(state.bookTitle)}.m4b</code>` : ''}
+                    ${received ? ` • Output: <code id="book-output-path">~/Desktop/${safeSlug(state.bookTitle)}.m4b</code>` : ''}
                   </div>
                 </div>
                 <div style="display:flex;gap:5px;flex-shrink:0;">
@@ -1355,11 +1370,11 @@ function renderMainTabContent() {
               <div class="form-grid">
                 <div class="form-field">
                   <label for="book-title-input">${escapeHtml(t('book.titleLabel'))}</label>
-                  <input id="book-title-input" class="win98-input" type="text" value="${escapeHtml(state.bookTitle)}" ${!state.selectedFile || state.analysisStatus === 'analyzing' ? 'readonly' : ''} />
+                  <input id="book-title-input" class="win98-input" type="text" value="${escapeHtml(state.bookTitle)}" title="${escapeHtml(state.bookTitle)}" ${!state.selectedFile || state.analysisStatus === 'analyzing' ? 'readonly' : ''} />
                 </div>
                 <div class="form-field">
                   <label for="book-author-input">${escapeHtml(t('book.authorLabel'))}</label>
-                  <input id="book-author-input" class="win98-input" type="text" value="${escapeHtml(state.bookAuthor)}" ${!state.selectedFile || state.analysisStatus === 'analyzing' ? 'readonly' : ''} />
+                  <input id="book-author-input" class="win98-input" type="text" value="${escapeHtml(state.bookAuthor)}" title="${escapeHtml(state.bookAuthor)}" ${!state.selectedFile || state.analysisStatus === 'analyzing' ? 'readonly' : ''} />
                 </div>
               </div>
             </div>
@@ -1500,11 +1515,11 @@ function renderMainTabContent() {
       return `
         <div class="library-row" data-job-key="${escapeHtml(key)}">
           <div style="min-width:0;">
-            <div>
+            <div class="library-row-title" title="${escapeHtml(job.title || job.jobId)}">
               <strong>${escapeHtml(job.title || job.jobId)}</strong>
               <span style="color:var(--text-muted);"> — ${escapeHtml(job.author || t('book.unknownAuthor'))}</span>
             </div>
-            <div style="font-size:11px;color:var(--text-muted);">
+            <div class="library-row-meta" style="font-size:11px;color:var(--text-muted);">
               <span class="badge-tag ${badgeClass}">${escapeHtml(statusLabel)}</span>
               ${escapeHtml(metaBits)}
               ${job.error?.code ? ` • [${escapeHtml(job.error.code)}]` : ''}${job.error?.message ? ` ${escapeHtml(job.error.message)}` : ''}
@@ -1540,11 +1555,11 @@ function renderMainTabContent() {
                   <div style="display:flex;align-items:center;gap:10px;min-width:0;">
                     <div class="book-mini-spine" style="background:linear-gradient(180deg, ${pal[0]}, ${pal[1]});"></div>
                     <div style="min-width:0;">
-                      <div>
+                      <div class="library-row-title" title="${escapeHtml(book.title)}">
                         <strong>${escapeHtml(book.title)}</strong>
                         <span style="color:var(--text-muted);"> — ${escapeHtml(book.author || t('book.unknownAuthor'))}</span>
                       </div>
-                      <div style="font-size:11px;color:var(--text-muted);">
+                      <div class="library-row-meta" style="font-size:11px;color:var(--text-muted);" title="${escapeHtml(book.outputPath || '')}">
                         <span class="badge-tag ok">${escapeHtml(t('lib.verifiedBadge'))}</span>
                         ${escapeHtml(profLabel)} • ${escapeHtml(hostLabel)} • <code>${escapeHtml(shortId)}</code> • ${formatDuration(book.durationSeconds)} • ${formatFileSize(book.fileSizeBytes)} • <code>${escapeHtml(book.outputPath)}</code>
                       </div>
@@ -1720,7 +1735,7 @@ function renderConversionDialog() {
                   ${state.jobReview.unresolved.map((chunk) => `<div>
                     ${escapeHtml(t('job.chunkLabel', { id: chunk }))} ${escapeHtml(state.jobReview.reviewIssues?.filter((issue) => issue.chunkId === chunk)
                       .map((issue) => readableCode(issue.kind || issue.reason || issue.code)).filter(Boolean).join(', ') || '')}
-                    <audio controls preload="none" src="${escapeHtml(backend.apiBase)}/api/v1/jobs/${encodeURIComponent(state.jobReviewId)}/review-audio?chunk=${chunk}"></audio>
+                    <audio controls preload="none" src="${escapeHtml(backend.apiBase)}/api/v1/jobs/${encodeURIComponent(state.jobReviewId)}/review-audio?chunk=${chunk}${state.jobHostId ? `&hostId=${encodeURIComponent(state.jobHostId)}` : ''}${state.jobReview.reviewEvidenceSha256 ? `&evidenceSha256=${encodeURIComponent(state.jobReview.reviewEvidenceSha256)}` : ''}"></audio>
                   </div>`).join('')}
                 </div>
                 ${state.jobReview.reviewEvidenceSha256 && !state.jobRunning ? `
@@ -1836,7 +1851,21 @@ function renderActiveModal() {
   if (state.modal === 'audiobooks') {
     wide = true;
     title = 'My Audiobooks — Virtual Explorer';
-    const selectedBook = state.library.find((b) => b.id === state.explorerSelectedBookId) || state.library[0] || null;
+    const findLibraryBook = (key) => {
+      if (!key) return null;
+      const byComposite = state.library.find((b) => jobIdentityKey(b) === key);
+      if (byComposite) return byComposite;
+      const matches = state.library.filter((b) => b.id === key);
+      if (matches.length === 1) return matches[0];
+      if (matches.length > 1) {
+        const preferredHost = (state.bookAnalysis?.jobId === key && state.bookAnalysis?.hostId)
+          || state.jobHostId
+          || state.selectedHostId;
+        return matches.find((b) => (b.hostId || 'local') === preferredHost) || null;
+      }
+      return null;
+    };
+    const selectedBook = findLibraryBook(state.explorerSelectedBookId) || (!state.explorerSelectedBookId ? (state.library[0] || null) : null);
     const isConnected = Boolean(state.health.controllerConnected);
     body = `
       <div class="explorer-address-bar">
@@ -1854,7 +1883,7 @@ function renderActiveModal() {
                 <button type="button" class="win98-btn sm explorer-action-btn" data-lib-action="open-finder" ${isConnected ? '' : 'disabled'}>Open in Finder</button>
                 <button type="button" class="win98-btn sm explorer-action-btn" data-lib-action="open-books" ${isConnected ? '' : 'disabled'}>Open in Apple Books</button>
                 <button type="button" class="win98-btn sm explorer-action-btn" data-lib-action="download" ${isConnected ? '' : 'disabled'}>Re-download</button>
-                <button type="button" class="win98-btn sm primary open-media-btn" data-book-id="${selectedBook.id}">Physical Media...</button>
+                <button type="button" class="win98-btn sm primary open-media-btn" data-book-id="${escapeHtml(jobIdentityKey(selectedBook))}">Physical Media...</button>
               </div>`
             : ''
         }
@@ -1882,10 +1911,11 @@ function renderActiveModal() {
                   ${state.library
                     .map((b) => {
                       const pal = b.coverPalette || ['#7ec4cf', '#b88cc9'];
-                      const isSel = selectedBook && b.id === selectedBook.id;
+                      const bookKey = jobIdentityKey(b);
+                      const isSel = selectedBook && jobIdentityKey(selectedBook) === bookKey;
                       const dateStr = b.completedAt ? String(b.completedAt).slice(0, 10) : 'Not Available';
                       return `
-                      <tr class="explorer-book-row" data-book-id="${b.id}" style="cursor:pointer;background:${isSel ? 'var(--bg-surface)' : 'transparent'};">
+                      <tr class="explorer-book-row" data-book-id="${escapeHtml(bookKey)}" data-host-id="${escapeHtml(b.hostId || 'local')}" style="cursor:pointer;background:${isSel ? 'var(--bg-surface)' : 'transparent'};">
                         <td><div style="width:18px;height:24px;background:linear-gradient(180deg,${pal[0]},${pal[1]});border:1px solid var(--bevel-black);"></div></td>
                         <td>
                           <strong>${escapeHtml(b.title)}</strong>
@@ -2138,7 +2168,12 @@ function renderActiveModal() {
     body = chapterInspector();
   } else if (state.modal === 'media') {
     wide = true;
-    const book = state.library.find((b) => b.id === state.mediaBookId) || state.library[0];
+    const book = state.mediaBookId
+      ? (state.library.find((b) => jobIdentityKey(b) === state.mediaBookId) || null)
+      : null;
+    const editions = getMediaEditions(state.mediaFormat);
+    const activeEditionId = state.mediaEditionsByFormat[state.mediaFormat] || editions[0].id;
+    const dims = getMediaCanvasDimensions(state.mediaFormat);
     title = `Physical Media Generator — ${book ? book.title : 'No Book Selected'}`;
     body = book
       ? `
@@ -2146,17 +2181,24 @@ function renderActiveModal() {
         <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
           <label for="media-book-select"><strong>Book:</strong></label>
           <select id="media-book-select" class="win98-select">
-            ${state.library.map((b) => `<option value="${b.id}" ${b.id === book.id ? 'selected' : ''}>${escapeHtml(b.title)}</option>`).join('')}
+            ${state.library.map((b) => {
+              const key = jobIdentityKey(b);
+              return `<option value="${escapeHtml(key)}" ${key === jobIdentityKey(book) ? 'selected' : ''}>${escapeHtml(b.title)}</option>`;
+            }).join('')}
           </select>
           <label for="media-format-select"><strong>Format:</strong></label>
           <select id="media-format-select" class="win98-select">
             ${MEDIA_FORMATS.map((f) => `<option value="${f.id}" ${f.id === state.mediaFormat ? 'selected' : ''}>${f.name}</option>`).join('')}
           </select>
+          <label for="media-edition-select"><strong>Edition:</strong></label>
+          <select id="media-edition-select" class="win98-select">
+            ${editions.map((ed) => `<option value="${ed.id}" ${ed.id === activeEditionId ? 'selected' : ''}>${escapeHtml(ed.name)}</option>`).join('')}
+          </select>
         </div>
         <button type="button" id="export-media-png-btn" class="win98-btn primary">Export PNG...</button>
       </div>
-      <div class="win98-inset" style="padding:10px;text-align:center;background:#231e33;">
-        <canvas id="physical-media-canvas" width="680" height="420" style="max-width:100%;height:auto;display:block;margin:0 auto;"></canvas>
+      <div id="physical-media-stage" class="win98-inset" data-orientation="${dims.orientation}" style="padding:10px;text-align:center;background:#231e33;">
+        <canvas id="physical-media-canvas" width="${dims.width}" height="${dims.height}" style="max-width:100%;max-height:480px;width:auto;height:auto;display:block;margin:0 auto;"></canvas>
       </div>
       <div style="font-size:11px;color:var(--text-muted);margin-top:6px;display:flex;justify-content:space-between;">
         <span>Rendered locally using verified book metadata. Does not alter or transcode your M4B file.</span>
@@ -2174,7 +2216,7 @@ function renderActiveModal() {
   } else if (state.modal === 'mall') {
     wide = true;
     title = 'Crystal Plaza — Atrium Level B2';
-    body = renderAbandonedMallHtml(state.library);
+    body = renderAbandonedMallHtml(state.library, state.mallWing);
   } else if (state.modal === 'website') {
     wide = true;
     title = 'Internet 98 — The Last Website on Earth (Offline Mirror)';
@@ -2513,14 +2555,16 @@ function renderActiveModal() {
 function renderOracleToast() {
   if (!state.oracleMessage) return '';
   return `
-    <div class="win98-window oracle-toast" role="status" aria-live="polite" style="width:368px;">
+    <div class="win98-window oracle-toast" role="status" aria-live="polite">
       <div class="win98-titlebar">
-        <span class="win98-titlebar-title">The Oracle • Entry #${String(((state.oracleIndex - 1 + ORACLE_MESSAGES.length) % ORACLE_MESSAGES.length) + 1).padStart(3, '0')}</span>
+        <span class="win98-titlebar-title">The Oracle • Entry #${String(state.oracleEntryNumber || 1).padStart(3, '0')}</span>
         <button type="button" class="win98-ctrl-btn" id="close-oracle-btn" title="Dismiss (Esc)">×</button>
       </div>
       <div class="oracle-body-row">
-        <img class="oracle-portrait" src="${GENERATED_ASSETS.oracleBust}" alt="Classical Carrara marble bust" />
-        <div style="font-style:italic;font-size:12px;line-height:1.45;">
+        <div class="oracle-portrait-frame">
+          <img class="oracle-portrait" src="${GENERATED_ASSETS.oracleBust}" alt="Classical Carrara marble bust" />
+        </div>
+        <div style="font-style:italic;font-size:12px;line-height:1.45;min-width:0;">
           “${escapeHtml(state.oracleMessage)}”
         </div>
       </div>
@@ -2533,6 +2577,10 @@ function activateDesktopAction(action) {
   state.explorerNotice = null;
   if (action === 'focus-studio') {
     state.modal = null;
+    if (windowUiState.mode === 'minimized') {
+      windowUiState.mode = 'normal';
+    }
+    syncAdaptiveWindowLayout();
   } else if (action === 'open-audiobooks') {
     state.modal = 'audiobooks';
   } else if (action === 'open-computer') {
@@ -2543,6 +2591,9 @@ function activateDesktopAction(action) {
     state.notepadFileId = 'readme-1998';
     state.modal = 'notepad';
   } else if (action === 'open-media') {
+    if (!state.mediaBookId && state.library.length) {
+      state.mediaBookId = jobIdentityKey(state.library[0]);
+    }
     state.modal = 'media';
   } else if (action === 'open-archives') {
     state.modal = 'archives';
@@ -2611,128 +2662,273 @@ function renderLanguageOnboardingOverlay() {
   `;
 }
 
+const regionPatcher = createRegionPatcher();
+let bindAbortController = null;
+let appShellRefs = null;
+let dreamCanvasRef = null;
+
+const windowUiState = {
+  mode: 'normal', // 'normal' | 'maximized' | 'minimized'
+  dragOffset: null, // { dx, dy } relative to centered adaptive position
+  lastLayout: null,
+};
+let viewportRafId = null;
+let dprMediaQuery = null;
+
+function syncAdaptiveWindowLayout() {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return null;
+  const vw = document.documentElement?.clientWidth || window.innerWidth || 1280;
+  const vh = document.documentElement?.clientHeight || window.innerHeight || 800;
+  const layout = computeAdaptiveWindowLayout(vw, vh, {
+    mode: windowUiState.mode,
+    dragOffset: windowUiState.dragOffset,
+  });
+  windowUiState.lastLayout = layout;
+  applyAdaptiveWindowLayout(document.documentElement, appShellRefs?.mainWindow || null, layout);
+  const maxBtn = document.getElementById('main-win-max-btn');
+  if (maxBtn) {
+    const isMax = windowUiState.mode === 'maximized';
+    maxBtn.textContent = isMax ? '❐' : '□';
+    maxBtn.setAttribute('aria-pressed', isMax ? 'true' : 'false');
+  }
+  const restoreBtn = document.getElementById('taskbar-restore-studio-btn');
+  if (restoreBtn) {
+    restoreBtn.classList.toggle('hidden', windowUiState.mode !== 'minimized');
+  }
+  return layout;
+}
+
+function scheduleAdaptiveWindowLayout() {
+  if (typeof window === 'undefined') return;
+  if (viewportRafId !== null) return;
+  viewportRafId = window.requestAnimationFrame(() => {
+    viewportRafId = null;
+    syncAdaptiveWindowLayout();
+  });
+}
+
+function setupViewportWatchers() {
+  if (typeof window === 'undefined') return;
+  window.addEventListener('resize', scheduleAdaptiveWindowLayout, { passive: true });
+  if (typeof ResizeObserver !== 'undefined' && document.documentElement) {
+    const ro = new ResizeObserver(scheduleAdaptiveWindowLayout);
+    ro.observe(document.documentElement);
+  }
+  const watchDpr = () => {
+    if (dprMediaQuery) {
+      dprMediaQuery.removeEventListener?.('change', handleDprChange);
+    }
+    if (typeof window.matchMedia === 'function') {
+      dprMediaQuery = window.matchMedia(`(resolution: ${window.devicePixelRatio || 1}dppx)`);
+      dprMediaQuery.addEventListener?.('change', handleDprChange);
+    }
+  };
+  const handleDprChange = () => {
+    watchDpr();
+    scheduleAdaptiveWindowLayout();
+  };
+  watchDpr();
+  window.__studio98NotifyViewportChange = () => {
+    syncAdaptiveWindowLayout();
+  };
+  window.__studio98GetWindowLayout = () => windowUiState.lastLayout;
+}
+
+function ensureAppShell(app) {
+  if (appShellRefs && appShellRefs.root === app && app.contains(appShellRefs.mainWindow)) {
+    return appShellRefs;
+  }
+  regionPatcher.reset();
+  app.innerHTML = `
+    <div data-layer="desktop-icons" style="display:contents;"></div>
+    <main class="win98-window main-app-window" aria-label="Audiobook Studio 98">
+      <header class="win98-titlebar" data-region="titlebar"></header>
+      <nav class="win98-menubar" aria-label="Application menu" data-region="menubar"></nav>
+      <div class="hero-banner-wrap" data-region="hero-banner"></div>
+      <div class="win98-tabs-bar" role="tablist" data-region="tabs-bar"></div>
+      <section class="win98-tab-panel" data-region="tab-panel"></section>
+      <footer class="win98-statusbar" data-region="statusbar"></footer>
+    </main>
+    <div data-layer="conversion-dialog" style="display:contents;"></div>
+    <div data-layer="modal" style="display:contents;"></div>
+    <div data-layer="onboarding" style="display:contents;"></div>
+    <div data-layer="oracle-toast" style="display:contents;"></div>
+    <div data-layer="context-menu" style="display:contents;"></div>
+    <div class="win98-taskbar" aria-label="Desktop taskbar" data-region="taskbar"></div>
+  `;
+  appShellRefs = {
+    root: app,
+    desktopIcons: app.querySelector('[data-layer="desktop-icons"]'),
+    mainWindow: app.querySelector('main.main-app-window'),
+    titlebar: app.querySelector('[data-region="titlebar"]'),
+    menubar: app.querySelector('[data-region="menubar"]'),
+    heroBanner: app.querySelector('[data-region="hero-banner"]'),
+    tabsBar: app.querySelector('[data-region="tabs-bar"]'),
+    tabPanel: app.querySelector('[data-region="tab-panel"]'),
+    statusbar: app.querySelector('[data-region="statusbar"]'),
+    conversionDialog: app.querySelector('[data-layer="conversion-dialog"]'),
+    modal: app.querySelector('[data-layer="modal"]'),
+    onboarding: app.querySelector('[data-layer="onboarding"]'),
+    oracleToast: app.querySelector('[data-layer="oracle-toast"]'),
+    contextMenu: app.querySelector('[data-layer="context-menu"]'),
+    taskbar: app.querySelector('[data-region="taskbar"]'),
+  };
+  return appShellRefs;
+}
+
 function render() {
   const activeTheme = THEMES[state.themeId] || THEMES['dream-corporation'];
   const app = document.getElementById('app');
+  if (!app) return;
+  const shell = ensureAppShell(app);
 
-  app.innerHTML = `
-    ${renderDesktopIconsRail()}
-
-    <main class="win98-window" aria-label="Audiobook Studio 98">
-      <header class="win98-titlebar">
-        <div class="win98-titlebar-left">
-          ${renderAppIconSvg(18)}
-          <span class="win98-titlebar-title">${escapeHtml(t('shell.windowTitle'))}</span>
-        </div>
-        <div class="win98-titlebar-controls">
-          <button type="button" class="win98-ctrl-btn" title="${escapeHtml(t('shell.minimize'))}" aria-label="${escapeHtml(t('shell.minimize'))}">_</button>
-          <button type="button" class="win98-ctrl-btn" title="${escapeHtml(t('shell.maximize'))}" aria-label="${escapeHtml(t('shell.maximize'))}">□</button>
-          <button type="button" class="win98-ctrl-btn" title="${escapeHtml(t('shell.close'))}" aria-label="${escapeHtml(t('shell.close'))}">×</button>
-        </div>
-      </header>
-
-      <nav class="win98-menubar" aria-label="Application menu">
-        <div class="win98-menu-items">
-          <button type="button" class="win98-menu-btn" id="menu-open-file" title="${escapeHtml(t('menu.fileTip'))}">${escapeHtml(t('menu.file'))}</button>
-          <button type="button" class="win98-menu-btn" id="menu-chapters" title="${escapeHtml(t('menu.chaptersTip'))}">${escapeHtml(t('menu.chapters'))}</button>
-          <button type="button" class="win98-menu-btn" id="menu-voices" title="${escapeHtml(t('menu.voicesTip'))}">${escapeHtml(t('menu.voices'))}</button>
-          <button type="button" class="win98-menu-btn" id="menu-themes" title="${escapeHtml(t('menu.viewTip'))}">${escapeHtml(t('menu.view'))}</button>
-          <button type="button" class="win98-menu-btn" id="menu-about" title="${escapeHtml(t('menu.helpTip'))}">${escapeHtml(t('menu.help'))}</button>
-        </div>
-        <span id="corp-catalog-trigger" class="win98-corp-badge" title="Imaginary Multimedia Corporation — 1998 Hardware Catalog">
-          IMC ’98
-        </span>
-      </nav>
-
-      <div class="hero-banner-wrap">
-        ${renderBannerSvg()}
-      </div>
-
-      <div class="win98-tabs-bar" role="tablist">
-        <button type="button" role="tab" aria-selected="${state.activeTab === 'convert'}" class="win98-tab ${state.activeTab === 'convert' ? 'active' : ''}" data-tab="convert">${renderIcon('book', 14)} ${escapeHtml(t('tab.convert'))}</button>
-        <button type="button" role="tab" aria-selected="${state.activeTab === 'voices'}" class="win98-tab ${state.activeTab === 'voices' ? 'active' : ''}" data-tab="voices">${renderIcon('disc', 14)} ${escapeHtml(t('tab.voices'))}</button>
-        <button type="button" role="tab" aria-selected="${state.activeTab === 'library'}" class="win98-tab ${state.activeTab === 'library' ? 'active' : ''}" data-tab="library">${renderIcon('disc', 14)} ${escapeHtml(t('tab.library', { count: state.library.length }))}</button>
-        <button type="button" role="tab" aria-selected="${state.activeTab === 'display'}" class="win98-tab ${state.activeTab === 'display' ? 'active' : ''}" data-tab="display">${renderIcon('palette', 14)} ${escapeHtml(t('tab.display'))}</button>
-      </div>
-
-      <section class="win98-tab-panel">
-        ${renderMainTabContent()}
-      </section>
-
-      <footer class="win98-statusbar">
-        <div class="win98-status-cell grow" id="statusbar-health-cell" style="cursor:${state.health.connected ? 'default' : 'pointer'};">
-          ${renderHostStatusText()}
-        </div>
-        <div class="win98-status-cell" title="${escapeHtml(t('status.activeThemeTip'))}">${activeTheme.name}</div>
-        <div class="win98-status-cell" title="Luca Alberti Edition" style="cursor:pointer;" id="statusbar-edition-btn">
-          ${renderMonogramSvg(13)}
-          <span>Luca Alberti Edition</span>
-        </div>
-      </footer>
-    </main>
-
-    ${renderConversionDialog()}
-    ${renderActiveModal()}
-    ${renderLanguageOnboardingOverlay()}
-    ${renderOracleToast()}
-    ${renderContextMenu()}
-
-    <div class="win98-taskbar" aria-label="Desktop taskbar">
-      <div class="taskbar-left">
-        <button type="button" id="taskbar-about-btn" class="win98-btn start-btn">
-          ${renderAppIconSvg(14)}
-          <span>Studio 98</span>
-        </button>
-        <button type="button" id="taskbar-audiobooks-btn" class="win98-btn sm">${escapeHtml(t('taskbar.myAudiobooks'))}</button>
-        <button type="button" id="taskbar-voices-btn" class="win98-btn sm">${escapeHtml(t('taskbar.voiceLibrary'))}</button>
-        <button type="button" id="taskbar-docs-btn" class="win98-btn sm">${escapeHtml(t('taskbar.documents'))}</button>
-        <span style="color:var(--text-muted);margin-left:4px;">${SLOGANS[0]}</span>
-      </div>
-      <div class="taskbar-tray">
-        <div class="taskbar-lang-switcher" id="taskbar-locale-switcher" role="group" aria-label="${escapeHtml(t('taskbar.langSwitcherLabel'))}" title="${escapeHtml(t('taskbar.langSwitcherLabel'))}">
-          <button type="button" class="taskbar-lang-btn ${state.interfaceLocale === 'it' ? 'active' : ''}" data-set-locale="it" aria-pressed="${state.interfaceLocale === 'it'}">IT</button>
-          <button type="button" class="taskbar-lang-btn ${state.interfaceLocale === 'en' ? 'active' : ''}" data-set-locale="en" aria-pressed="${state.interfaceLocale === 'en'}">EN</button>
-        </div>
-        <span class="taskbar-tray-pill" id="tray-computer-btn" title="${escapeHtml(t('taskbar.computerTip'))}">
-          <span class="status-dot ${state.health.controllerConnected && getSelectedHost().state === 'ready' ? '' : 'err'}"></span>
-          <span>${!state.health.controllerConnected ? escapeHtml(t('taskbar.offline')) : (getSelectedHost().state === 'ready' ? escapeHtml(t('taskbar.mlxReady')) : escapeHtml(translateHostState(state.interfaceLocale, getSelectedHost().state, getSelectedHost().stateLabel || t('taskbar.setup')).toUpperCase()))}</span>
-        </span>
-        <div class="taskbar-clock" id="taskbar-clock">19:98</div>
-      </div>
+  const titlebarHtml = `
+    <div class="win98-titlebar-left">
+      ${renderAppIconSvg(18)}
+      <span class="win98-titlebar-title">${escapeHtml(t('shell.windowTitle'))}</span>
+    </div>
+    <div class="win98-titlebar-controls">
+      <button type="button" id="main-win-min-btn" class="win98-ctrl-btn" title="${escapeHtml(t('shell.minimize'))}" aria-label="${escapeHtml(t('shell.minimize'))}">_</button>
+      <button type="button" id="main-win-max-btn" class="win98-ctrl-btn" title="${escapeHtml(t('shell.maximize'))}" aria-label="${escapeHtml(t('shell.maximize'))}" aria-pressed="${windowUiState.mode === 'maximized' ? 'true' : 'false'}">${windowUiState.mode === 'maximized' ? '❐' : '□'}</button>
+      <button type="button" id="main-win-close-btn" class="win98-ctrl-btn" title="${escapeHtml(t('shell.close'))}" aria-label="${escapeHtml(t('shell.close'))}">×</button>
     </div>
   `;
 
-  bindEvents();
-  updateClock();
+  const menubarHtml = `
+    <div class="win98-menu-items">
+      <button type="button" class="win98-menu-btn" id="menu-open-file" title="${escapeHtml(t('menu.fileTip'))}">${escapeHtml(t('menu.file'))}</button>
+      <button type="button" class="win98-menu-btn" id="menu-chapters" title="${escapeHtml(t('menu.chaptersTip'))}">${escapeHtml(t('menu.chapters'))}</button>
+      <button type="button" class="win98-menu-btn" id="menu-voices" title="${escapeHtml(t('menu.voicesTip'))}">${escapeHtml(t('menu.voices'))}</button>
+      <button type="button" class="win98-menu-btn" id="menu-themes" title="${escapeHtml(t('menu.viewTip'))}">${escapeHtml(t('menu.view'))}</button>
+      <button type="button" class="win98-menu-btn" id="menu-about" title="${escapeHtml(t('menu.helpTip'))}">${escapeHtml(t('menu.help'))}</button>
+    </div>
+    <span id="corp-catalog-trigger" class="win98-corp-badge" title="Imaginary Multimedia Corporation — 1998 Hardware Catalog">
+      IMC ’98
+    </span>
+  `;
 
-  if (state.modal === 'media') {
+  const tabsBarHtml = `
+    <button type="button" role="tab" aria-selected="${state.activeTab === 'convert'}" class="win98-tab ${state.activeTab === 'convert' ? 'active' : ''}" data-tab="convert">${renderIcon('book', 14)} ${escapeHtml(t('tab.convert'))}</button>
+    <button type="button" role="tab" aria-selected="${state.activeTab === 'voices'}" class="win98-tab ${state.activeTab === 'voices' ? 'active' : ''}" data-tab="voices">${renderIcon('disc', 14)} ${escapeHtml(t('tab.voices'))}</button>
+    <button type="button" role="tab" aria-selected="${state.activeTab === 'library'}" class="win98-tab ${state.activeTab === 'library' ? 'active' : ''}" data-tab="library">${renderIcon('disc', 14)} ${escapeHtml(t('tab.library', { count: state.library.length }))}</button>
+    <button type="button" role="tab" aria-selected="${state.activeTab === 'display'}" class="win98-tab ${state.activeTab === 'display' ? 'active' : ''}" data-tab="display">${renderIcon('palette', 14)} ${escapeHtml(t('tab.display'))}</button>
+  `;
+
+  const statusbarHtml = `
+    <div class="win98-status-cell grow" id="statusbar-health-cell" style="cursor:${state.health.connected ? 'default' : 'pointer'};">
+      ${renderHostStatusText()}
+    </div>
+    <div class="win98-status-cell" title="${escapeHtml(t('status.activeThemeTip'))}">${activeTheme.name}</div>
+    <div class="win98-status-cell" title="Luca Alberti Edition" style="cursor:pointer;" id="statusbar-edition-btn">
+      ${renderMonogramSvg(13)}
+      <span>Luca Alberti Edition</span>
+    </div>
+  `;
+
+  const taskbarHtml = `
+    <div class="taskbar-left">
+      <button type="button" id="taskbar-about-btn" class="win98-btn start-btn">
+        ${renderAppIconSvg(14)}
+        <span>Studio 98</span>
+      </button>
+      <button type="button" id="taskbar-restore-studio-btn" class="win98-btn sm primary ${windowUiState.mode === 'minimized' ? '' : 'hidden'}">${renderAppIconSvg(12)} Audiobook Studio 98</button>
+      <button type="button" id="taskbar-audiobooks-btn" class="win98-btn sm">${escapeHtml(t('taskbar.myAudiobooks'))}</button>
+      <button type="button" id="taskbar-voices-btn" class="win98-btn sm">${escapeHtml(t('taskbar.voiceLibrary'))}</button>
+      <button type="button" id="taskbar-docs-btn" class="win98-btn sm">${escapeHtml(t('taskbar.documents'))}</button>
+      <span style="color:var(--text-muted);margin-left:4px;">${SLOGANS[0]}</span>
+    </div>
+    <div class="taskbar-tray">
+      <div class="taskbar-lang-switcher" id="taskbar-locale-switcher" role="group" aria-label="${escapeHtml(t('taskbar.langSwitcherLabel'))}" title="${escapeHtml(t('taskbar.langSwitcherLabel'))}">
+        <button type="button" class="taskbar-lang-btn ${state.interfaceLocale === 'it' ? 'active' : ''}" data-set-locale="it" aria-pressed="${state.interfaceLocale === 'it'}">IT</button>
+        <button type="button" class="taskbar-lang-btn ${state.interfaceLocale === 'en' ? 'active' : ''}" data-set-locale="en" aria-pressed="${state.interfaceLocale === 'en'}">EN</button>
+      </div>
+      <span class="taskbar-tray-pill" id="tray-computer-btn" title="${escapeHtml(t('taskbar.computerTip'))}">
+        <span class="status-dot ${state.health.controllerConnected && getSelectedHost().state === 'ready' ? '' : 'err'}"></span>
+        <span>${!state.health.controllerConnected ? escapeHtml(t('taskbar.offline')) : (getSelectedHost().state === 'ready' ? escapeHtml(t('taskbar.mlxReady')) : escapeHtml(translateHostState(state.interfaceLocale, getSelectedHost().state, getSelectedHost().stateLabel || t('taskbar.setup')).toUpperCase()))}</span>
+      </span>
+      <div class="taskbar-clock" id="taskbar-clock">19:98</div>
+    </div>
+  `;
+
+  const modalViewKey = `${state.modal || ''}|${state.modal === 'notepad' ? state.notepadFileId : ''}|${state.modal === 'website' ? state.websiteSubpage : ''}`;
+  const jobViewKey = `${state.jobOpen ? 'open' : 'closed'}|${state.activeJobId || ''}`;
+
+  const changes = [
+    regionPatcher.patch('desktop-icons', shell.desktopIcons, renderDesktopIconsRail()),
+    regionPatcher.patch('titlebar', shell.titlebar, titlebarHtml),
+    regionPatcher.patch('menubar', shell.menubar, menubarHtml),
+    regionPatcher.patch('hero-banner', shell.heroBanner, renderBannerSvg()),
+    regionPatcher.patch('tabs-bar', shell.tabsBar, tabsBarHtml),
+    regionPatcher.patch('tab-panel', shell.tabPanel, renderMainTabContent(), {
+      viewKey: state.activeTab,
+      resetScrollOnViewChange: true,
+    }),
+    regionPatcher.patch('statusbar', shell.statusbar, statusbarHtml),
+    regionPatcher.patch('conversion-dialog', shell.conversionDialog, renderConversionDialog(), {
+      viewKey: jobViewKey,
+      resetScrollOnViewChange: true,
+    }),
+    regionPatcher.patch('modal', shell.modal, renderActiveModal(), {
+      viewKey: modalViewKey,
+      resetScrollOnViewChange: true,
+    }),
+    regionPatcher.patch('onboarding', shell.onboarding, renderLanguageOnboardingOverlay(), {
+      viewKey: state.languageSelected ? 'done' : 'open',
+    }),
+    regionPatcher.patch('oracle-toast', shell.oracleToast, renderOracleToast()),
+    regionPatcher.patch('context-menu', shell.contextMenu, renderContextMenu()),
+    regionPatcher.patch('taskbar', shell.taskbar, taskbarHtml),
+  ];
+
+  const anyChanged = changes.some((c) => c.changed);
+  const modalChanged = changes[8].changed;
+
+  if (anyChanged) {
+    bindEvents();
+    updateClock();
+  }
+  syncAdaptiveWindowLayout();
+
+  if (state.modal === 'media' && modalChanged) {
     const canvas = document.getElementById('physical-media-canvas');
-    const book = state.library.find((b) => b.id === state.mediaBookId) || state.library[0];
-    if (canvas && book) renderPhysicalMediaCanvas(canvas, book, state.mediaFormat);
+    const book = state.mediaBookId
+      ? (state.library.find((b) => jobIdentityKey(b) === state.mediaBookId) || null)
+      : null;
+    const editions = getMediaEditions(state.mediaFormat);
+    const activeEditionId = state.mediaEditionsByFormat[state.mediaFormat] || editions[0].id;
+    if (canvas && book) renderPhysicalMediaCanvas(canvas, book, state.mediaFormat, activeEditionId);
   }
 
   const dreamActive = (state.jobOpen && state.dreamModeOpen) || state.modal === 'dreamscape';
   if (dreamActive) {
     const canvas = document.getElementById('dream-canvas');
     if (canvas) {
-      if (dreamRenderer) dreamRenderer.stop();
-      dreamRenderer = new DreamModeRenderer(canvas);
+      if (!dreamRenderer || dreamCanvasRef !== canvas) {
+        if (dreamRenderer) dreamRenderer.stop();
+        dreamRenderer = new DreamModeRenderer(canvas);
+        dreamCanvasRef = canvas;
+        dreamRenderer.start();
+      }
       dreamRenderer.setScene(state.dreamScene);
       dreamRenderer.setProgress(state.modal === 'dreamscape' ? 50 : state.jobProgress);
       dreamRenderer.setReduceMotion(state.reduceMotion);
-      dreamRenderer.start();
     }
   } else if (dreamRenderer) {
     dreamRenderer.stop();
     dreamRenderer = null;
+    dreamCanvasRef = null;
   }
 }
 
 function bindEvents() {
+  bindAbortController?.abort();
+  bindAbortController = new AbortController();
+  const bindSignal = bindAbortController.signal;
+
   document.getElementById('chapter-profile-select')?.addEventListener('change', (e) => {
     applySelectionProfile(e.target.value);
     render();
-  });
+  }, { signal: bindSignal });
   document.getElementById('restore-recommended-chapters-btn')?.addEventListener('click', () => {
     if (hasManualChapterEdits()) {
       state.chapterModal = { kind: 'confirm_restore' };
@@ -2741,14 +2937,14 @@ function bindEvents() {
       applySelectionProfile('recommended');
       render();
     }
-  });
+  }, { signal: bindSignal });
   document.querySelectorAll('[data-chapter-edit]').forEach((input) => {
     input.addEventListener('change', () => {
       const id = input.dataset.chapterEdit;
       state.chapterEditSelected = state.chapterEditSelected.filter((x) => x !== id);
       if (input.checked) state.chapterEditSelected.push(id);
       render();
-    });
+    }, { signal: bindSignal });
   });
   document.querySelectorAll('[data-chapter-expand]').forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -2757,7 +2953,7 @@ function bindEvents() {
         item.expanded = !item.expanded;
         render();
       }
-    });
+    }, { signal: bindSignal });
   });
   document.querySelectorAll('[data-chapter-include]').forEach((input) => {
     input.addEventListener('change', () => {
@@ -2768,7 +2964,7 @@ function bindEvents() {
         syncChapterSelectionFromPlan();
       }
       render();
-    });
+    }, { signal: bindSignal });
   });
   document.querySelectorAll('[data-chapter-title]').forEach((input) => {
     input.addEventListener('change', () => {
@@ -2779,7 +2975,7 @@ function bindEvents() {
         item.title = title;
         syncChapterSelectionFromPlan();
       }
-    });
+    }, { signal: bindSignal });
   });
   document.getElementById('editor-merge-btn')?.addEventListener('click', () => {
     if (!consecutiveEditSelection()) return;
@@ -2787,7 +2983,7 @@ function bindEvents() {
     const first = state.chapterPlan[indices[0]];
     state.chapterModal = { kind: 'merge', ids: indices.map((i) => state.chapterPlan[i].id), title: first.title };
     render();
-  });
+  }, { signal: bindSignal });
   document.getElementById('editor-unmerge-btn')?.addEventListener('click', () => {
     if (state.chapterEditSelected.length !== 1) return;
     const idx = state.chapterPlan.findIndex((c) => c.id === state.chapterEditSelected[0]);
@@ -2805,13 +3001,13 @@ function bindEvents() {
     state.chapterEditSelected = [];
     syncChapterSelectionFromPlan();
     render();
-  });
+  }, { signal: bindSignal });
   document.getElementById('editor-preview-btn')?.addEventListener('click', async () => {
     if (state.chapterEditSelected.length !== 1 || !state.bookAnalysis?.jobId) return;
     const item = state.chapterPlan.find((c) => c.id === state.chapterEditSelected[0]);
     if (!item) return;
     try {
-      const parts = await Promise.all(item.sources.map((s) => backend.fetchSectionText(state.bookAnalysis.jobId, s.section)));
+      const parts = await Promise.all(item.sources.map((s) => backend.fetchSectionText(state.bookAnalysis.jobId, s.section, undefined, { hostId: state.bookAnalysis.hostId || state.selectedHostId })));
       const text = parts.map((p, k) => p.text.slice(item.sources[k].start, item.sources[k].end ?? p.text.length)).join('\n\n');
       state.chapterModal = { kind: 'preview', title: item.title, text, words: text.split(/\s+/).filter(Boolean).length, characters: text.length };
       render();
@@ -2819,14 +3015,14 @@ function bindEvents() {
       state.analysisError = err.message || 'Unable to load preview text.';
       render();
     }
-  });
+  }, { signal: bindSignal });
   document.getElementById('editor-split-btn')?.addEventListener('click', async () => {
     if (state.chapterEditSelected.length !== 1 || !state.bookAnalysis?.jobId) return;
     const item = state.chapterPlan.find((c) => c.id === state.chapterEditSelected[0]);
     if (!item || item.sources.length !== 1) return;
     const src = item.sources[0];
     try {
-      const data = await backend.fetchSectionText(state.bookAnalysis.jobId, src.section);
+      const data = await backend.fetchSectionText(state.bookAnalysis.jobId, src.section, undefined, { hostId: state.bookAnalysis.hostId || state.selectedHostId });
       const minOff = src.start;
       const maxOff = src.end ?? data.text.length;
       const boundaries = (data.splitBoundaries || []).filter((b) => b.offset > minOff && b.offset < maxOff);
@@ -2839,7 +3035,7 @@ function bindEvents() {
       state.analysisError = err.message || 'Unable to load split boundaries.';
       render();
     }
-  });
+  }, { signal: bindSignal });
   document.getElementById('editor-undo-btn')?.addEventListener('click', () => {
     if (!state.chapterUndoStack.length) return;
     state.chapterRedoStack.push(JSON.stringify({ plan: state.chapterPlan, profile: state.chapterSelection.profile }));
@@ -2849,7 +3045,7 @@ function bindEvents() {
     state.chapterEditSelected = [];
     syncChapterSelectionFromPlan();
     render();
-  });
+  }, { signal: bindSignal });
   document.getElementById('editor-redo-btn')?.addEventListener('click', () => {
     if (!state.chapterRedoStack.length) return;
     state.chapterUndoStack.push(JSON.stringify({ plan: state.chapterPlan, profile: state.chapterSelection.profile }));
@@ -2859,16 +3055,16 @@ function bindEvents() {
     state.chapterEditSelected = [];
     syncChapterSelectionFromPlan();
     render();
-  });
+  }, { signal: bindSignal });
   document.getElementById('modal-cancel-btn')?.addEventListener('click', () => {
     state.chapterModal = null;
     render();
-  });
+  }, { signal: bindSignal });
   document.getElementById('modal-confirm-restore-btn')?.addEventListener('click', () => {
     state.chapterModal = null;
     applySelectionProfile('recommended');
     render();
-  });
+  }, { signal: bindSignal });
   document.getElementById('modal-confirm-merge-btn')?.addEventListener('click', () => {
     const m = state.chapterModal;
     if (!m || m.kind !== 'merge') return;
@@ -2889,7 +3085,7 @@ function bindEvents() {
     state.chapterModal = null;
     syncChapterSelectionFromPlan();
     render();
-  });
+  }, { signal: bindSignal });
   document.getElementById('modal-confirm-split-btn')?.addEventListener('click', () => {
     const m = state.chapterModal;
     if (!m || m.kind !== 'split') return;
@@ -2916,7 +3112,7 @@ function bindEvents() {
     state.chapterModal = null;
     syncChapterSelectionFromPlan();
     render();
-  });
+  }, { signal: bindSignal });
   // Desktop Icons: single-click select, double-click open, keyboard arrows + Enter, right-click menu
   const iconBtns = Array.from(document.querySelectorAll('.desktop-icon-btn'));
   iconBtns.forEach((btn, idx) => {
@@ -2925,12 +3121,12 @@ function bindEvents() {
       state.contextMenu = null;
       state.selectedDesktopIcon = btn.dataset.iconId;
       render();
-      document.querySelector(`.desktop-icon-btn[data-icon-id="${state.selectedDesktopIcon}"]`)?.focus();
-    });
+      document.querySelector(`.desktop-icon-btn[data-icon-id="${state.selectedDesktopIcon}"]`)?.focus({ preventScroll: true });
+    }, { signal: bindSignal });
     btn.addEventListener('dblclick', (e) => {
       e.stopPropagation();
       activateDesktopAction(btn.dataset.action);
-    });
+    }, { signal: bindSignal });
     btn.addEventListener('keydown', (e) => {
       if (e.key === 'Enter' || e.key === ' ') {
         e.preventDefault();
@@ -2940,22 +3136,22 @@ function bindEvents() {
         const next = iconBtns[(idx + 1) % iconBtns.length];
         state.selectedDesktopIcon = next.dataset.iconId;
         render();
-        document.querySelector(`.desktop-icon-btn[data-icon-id="${state.selectedDesktopIcon}"]`)?.focus();
+        document.querySelector(`.desktop-icon-btn[data-icon-id="${state.selectedDesktopIcon}"]`)?.focus({ preventScroll: true });
       } else if (e.key === 'ArrowUp' || e.key === 'ArrowLeft') {
         e.preventDefault();
         const prev = iconBtns[(idx - 1 + iconBtns.length) % iconBtns.length];
         state.selectedDesktopIcon = prev.dataset.iconId;
         render();
-        document.querySelector(`.desktop-icon-btn[data-icon-id="${state.selectedDesktopIcon}"]`)?.focus();
+        document.querySelector(`.desktop-icon-btn[data-icon-id="${state.selectedDesktopIcon}"]`)?.focus({ preventScroll: true });
       }
-    });
+    }, { signal: bindSignal });
     btn.addEventListener('contextmenu', (e) => {
       e.preventDefault();
       e.stopPropagation();
       state.selectedDesktopIcon = btn.dataset.iconId;
       state.contextMenu = { x: e.clientX, y: e.clientY, type: 'icon', iconId: btn.dataset.iconId };
       render();
-    });
+    }, { signal: bindSignal });
   });
 
   // Desktop background right-click & dismiss context menu
@@ -3002,7 +3198,7 @@ function bindEvents() {
       } else {
         render();
       }
-    });
+    }, { signal: bindSignal });
   });
 
   // Tabs
@@ -3010,7 +3206,7 @@ function bindEvents() {
     btn.addEventListener('click', () => {
       state.activeTab = btn.dataset.tab;
       render();
-    });
+    }, { signal: bindSignal });
   });
 
   // Interface language onboarding, taskbar IT/EN switcher, and Voice Library controls
@@ -3020,41 +3216,41 @@ function bindEvents() {
       state.onboardingLocaleDraft = next;
       state.interfaceLocale = next;
       render();
-    });
+    }, { signal: bindSignal });
   });
   document.getElementById('confirm-initial-locale-btn')?.addEventListener('click', () => {
     setInterfaceLocale(state.onboardingLocaleDraft || state.interfaceLocale, { confirmOnboarding: true, persistBackend: true });
-  });
+  }, { signal: bindSignal });
   document.querySelectorAll('[data-set-locale]').forEach((btn) => {
     btn.addEventListener('click', () => {
       setInterfaceLocale(btn.dataset.setLocale, { confirmOnboarding: true, persistBackend: true });
-    });
+    }, { signal: bindSignal });
   });
   document.getElementById('menu-voices')?.addEventListener('click', () => {
     state.modal = null;
     state.activeTab = 'voices';
     render();
-  });
+  }, { signal: bindSignal });
   document.getElementById('taskbar-voices-btn')?.addEventListener('click', () => {
     state.modal = null;
     state.activeTab = 'voices';
     render();
-  });
+  }, { signal: bindSignal });
   document.getElementById('open-voice-library-inline-btn')?.addEventListener('click', () => {
     state.voiceLibrary.activeKey = `${state.language}_${state.narrator}`;
     state.voiceLibrary.passageLang = state.language;
     state.activeTab = 'voices';
     render();
-  });
+  }, { signal: bindSignal });
   document.querySelectorAll('.voice-lib-play-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
       toggleVoiceLibraryDemo(btn.dataset.voiceLang, btn.dataset.voiceId);
-    });
+    }, { signal: bindSignal });
   });
   document.getElementById('voice-lib-deck-toggle-btn')?.addEventListener('click', (e) => {
     const btn = e.currentTarget;
     toggleVoiceLibraryDemo(btn.dataset.voiceLang, btn.dataset.voiceId);
-  });
+  }, { signal: bindSignal });
   document.getElementById('voice-lib-seek-slider')?.addEventListener('input', (e) => {
     const sec = Number(e.currentTarget.value);
     state.voiceLibrary.currentTime = sec;
@@ -3069,7 +3265,7 @@ function bindEvents() {
     if (readout) {
       readout.textContent = `${formatMmSs(sec)} / ${formatMmSs(state.voiceLibrary.duration)}`;
     }
-  });
+  }, { signal: bindSignal });
   document.querySelectorAll('.voice-lib-use-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
       const nextLang = btn.dataset.voiceLang === 'en' ? 'en' : 'it';
@@ -3085,95 +3281,168 @@ function bindEvents() {
       }
       state.narrator = nextId;
       render();
-    });
+    }, { signal: bindSignal });
   });
   document.querySelectorAll('.voice-passage-lang-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
       state.voiceLibrary.passageLang = btn.dataset.passageLang === 'en' ? 'en' : 'it';
       render();
-    });
+    }, { signal: bindSignal });
   });
+
+  // Main Win98 window controls (minimize, maximize/restore, close-to-taskbar, and titlebar drag)
+  const toggleMaximizeMainWindow = () => {
+    windowUiState.mode = windowUiState.mode === 'maximized' ? 'normal' : 'maximized';
+    syncAdaptiveWindowLayout();
+  };
+  document.getElementById('main-win-min-btn')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    windowUiState.mode = 'minimized';
+    syncAdaptiveWindowLayout();
+  }, { signal: bindSignal });
+  document.getElementById('main-win-max-btn')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    toggleMaximizeMainWindow();
+  }, { signal: bindSignal });
+  document.getElementById('main-win-close-btn')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    windowUiState.mode = 'minimized';
+    syncAdaptiveWindowLayout();
+  }, { signal: bindSignal });
+  document.getElementById('taskbar-restore-studio-btn')?.addEventListener('click', () => {
+    windowUiState.mode = 'normal';
+    syncAdaptiveWindowLayout();
+  }, { signal: bindSignal });
+
+  const mainTitlebar = appShellRefs?.titlebar;
+  if (mainTitlebar) {
+    mainTitlebar.addEventListener('dblclick', (e) => {
+      if (e.target.closest('.win98-titlebar-controls')) return;
+      toggleMaximizeMainWindow();
+    }, { signal: bindSignal });
+
+    mainTitlebar.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0) return;
+      if (e.target.closest('.win98-titlebar-controls')) return;
+      if (windowUiState.mode !== 'normal') return;
+      const winEl = appShellRefs?.mainWindow;
+      const startLayout = windowUiState.lastLayout || syncAdaptiveWindowLayout();
+      if (!winEl || !startLayout) return;
+
+      const baseLayout = computeAdaptiveWindowLayout(startLayout.viewportWidth, startLayout.viewportHeight, {
+        mode: 'normal',
+        dragOffset: null,
+      });
+      const startLeft = startLayout.left;
+      const startTop = startLayout.top;
+      const startX = e.clientX;
+      const startY = e.clientY;
+
+      winEl.classList.add('is-dragging');
+      mainTitlebar.setPointerCapture?.(e.pointerId);
+
+      const onMove = (mv) => {
+        const nextLeft = startLeft + (mv.clientX - startX);
+        const nextTop = startTop + (mv.clientY - startY);
+        windowUiState.dragOffset = {
+          dx: nextLeft - baseLayout.left,
+          dy: nextTop - baseLayout.top,
+        };
+        syncAdaptiveWindowLayout();
+      };
+      const onUp = () => {
+        winEl.classList.remove('is-dragging');
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', onUp);
+        window.removeEventListener('pointercancel', onUp);
+      };
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', onUp);
+      window.addEventListener('pointercancel', onUp);
+    }, { signal: bindSignal });
+  }
 
   // Menu bar & taskbar
   document.getElementById('menu-open-file')?.addEventListener('click', () => {
     state.activeTab = 'convert';
     render();
     document.getElementById('book-file-input')?.click();
-  });
+  }, { signal: bindSignal });
   document.getElementById('menu-chapters')?.addEventListener('click', () => {
     if (!state.bookLoaded) return;
     state.modal = 'chapters';
     render();
-  });
+  }, { signal: bindSignal });
   document.getElementById('menu-themes')?.addEventListener('click', () => {
     state.activeTab = 'display';
     render();
-  });
+  }, { signal: bindSignal });
   const openAbout = () => {
     state.modal = 'about';
     render();
   };
-  document.getElementById('menu-about')?.addEventListener('click', openAbout);
-  document.getElementById('taskbar-about-btn')?.addEventListener('click', openAbout);
-  document.getElementById('statusbar-edition-btn')?.addEventListener('click', openAbout);
-  document.getElementById('desktop-la-emblem')?.addEventListener('click', openAbout);
-  document.getElementById('taskbar-audiobooks-btn')?.addEventListener('click', () => activateDesktopAction('open-audiobooks'));
-  document.getElementById('taskbar-docs-btn')?.addEventListener('click', () => activateDesktopAction('open-documents'));
-  document.getElementById('tray-computer-btn')?.addEventListener('click', () => activateDesktopAction('open-computer'));
-  document.getElementById('open-explorer-from-tab')?.addEventListener('click', () => activateDesktopAction('open-audiobooks'));
+  document.getElementById('menu-about')?.addEventListener('click', openAbout, { signal: bindSignal });
+  document.getElementById('taskbar-about-btn')?.addEventListener('click', openAbout, { signal: bindSignal });
+  document.getElementById('statusbar-edition-btn')?.addEventListener('click', openAbout, { signal: bindSignal });
+  document.getElementById('desktop-la-emblem')?.addEventListener('click', openAbout, { signal: bindSignal });
+  document.getElementById('taskbar-audiobooks-btn')?.addEventListener('click', () => activateDesktopAction('open-audiobooks'), { signal: bindSignal });
+  document.getElementById('taskbar-docs-btn')?.addEventListener('click', () => activateDesktopAction('open-documents'), { signal: bindSignal });
+  document.getElementById('tray-computer-btn')?.addEventListener('click', () => activateDesktopAction('open-computer'), { signal: bindSignal });
+  document.getElementById('open-explorer-from-tab')?.addEventListener('click', () => activateDesktopAction('open-audiobooks'), { signal: bindSignal });
 
   document.getElementById('statusbar-health-cell')?.addEventListener('click', async () => {
     if (!state.health.connected) {
       state.health = await backend.checkHealth();
       render();
     }
-  });
+  }, { signal: bindSignal });
 
   // Secret 7 — Product Catalog 1998
   document.getElementById('corp-catalog-trigger')?.addEventListener('click', () => {
     state.modal = 'catalog';
     render();
-  });
+  }, { signal: bindSignal });
 
-  // Secret 4 — The Oracle
+  // Secret 4 — The Oracle (deterministic session-seeded shuffle, no repeats in cycle)
   document.getElementById('oracle-bust-trigger')?.addEventListener('click', () => {
-    state.oracleMessage = ORACLE_MESSAGES[state.oracleIndex % ORACLE_MESSAGES.length];
-    state.oracleIndex += 1;
+    const draw = oracleDeck.next();
+    state.oracleMessage = draw.message;
+    state.oracleEntryNumber = draw.entryNumber;
     render();
-  });
+  }, { signal: bindSignal });
   document.getElementById('close-oracle-btn')?.addEventListener('click', () => {
     state.oracleMessage = null;
     render();
-  });
+  }, { signal: bindSignal });
 
   // Convert tab controls
   const dropzone = document.getElementById('book-dropzone');
   const fileInput = document.getElementById('book-file-input');
   if (dropzone && fileInput) {
-    dropzone.addEventListener('click', () => fileInput.click());
+    dropzone.addEventListener('click', () => fileInput.click(), { signal: bindSignal });
     dropzone.addEventListener('keydown', (e) => {
       if (e.key === 'Enter' || e.key === ' ') {
         e.preventDefault();
         fileInput.click();
       }
-    });
+    }, { signal: bindSignal });
     dropzone.addEventListener('dragover', (e) => {
       e.preventDefault();
       dropzone.classList.add('drag-over');
-    });
-    dropzone.addEventListener('dragleave', () => dropzone.classList.remove('drag-over'));
+    }, { signal: bindSignal });
+    dropzone.addEventListener('dragleave', () => dropzone.classList.remove('drag-over'), { signal: bindSignal });
     dropzone.addEventListener('drop', (e) => {
       e.preventDefault();
       dropzone.classList.remove('drag-over');
       const file = e.dataTransfer?.files?.[0];
       if (file) handleFileSelected(file);
-    });
+    }, { signal: bindSignal });
     fileInput.addEventListener('change', (e) => {
       const file = e.target.files?.[0];
       if (file) handleFileSelected(file);
-    });
+    }, { signal: bindSignal });
   }
-  document.getElementById('browse-book-btn')?.addEventListener('click', () => fileInput?.click());
+  document.getElementById('browse-book-btn')?.addEventListener('click', () => fileInput?.click(), { signal: bindSignal });
   document.getElementById('clear-book-btn')?.addEventListener('click', () => {
     invalidateAnalysis();
     state.metadataOverrides = {};
@@ -3182,12 +3451,12 @@ function bindEvents() {
     state.bookTitle = '';
     state.bookAuthor = '';
     render();
-  });
-  document.getElementById('retry-analysis-btn')?.addEventListener('click', () => analyzeBook());
+  }, { signal: bindSignal });
+  document.getElementById('retry-analysis-btn')?.addEventListener('click', () => analyzeBook(), { signal: bindSignal });
   document.getElementById('inspect-chapters-btn')?.addEventListener('click', () => {
     state.modal = 'chapters';
     render();
-  });
+  }, { signal: bindSignal });
 
   for (const [field, inputId, stateKey] of [
     ['title', 'book-title-input', 'bookTitle'],
@@ -3204,21 +3473,21 @@ function bindEvents() {
           render();
         }
       }
-    });
+    }, { signal: bindSignal });
   }
 
   // Language cards
   document.querySelectorAll('.lang-card').forEach((btn) => {
     btn.addEventListener('click', () => {
       changeLanguage(btn.dataset.lang);
-    });
+    }, { signal: bindSignal });
     btn.addEventListener('keydown', (e) => {
       if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
         e.preventDefault();
         changeLanguage(state.language === 'it' ? 'en' : 'it');
-        document.querySelector(`.lang-card[data-lang="${state.language}"]`)?.focus();
+        document.querySelector(`.lang-card[data-lang="${state.language}"]`)?.focus({ preventScroll: true });
       }
-    });
+    }, { signal: bindSignal });
   });
 
   const selectProcessingHost = async (nextHost) => {
@@ -3226,27 +3495,43 @@ function bindEvents() {
       await openHostsModal({ addRemote: true });
       return;
     }
+    const gen = (state._hostSelectionGen = (state._hostSelectionGen || 0) + 1);
     state.selectedHostId = nextHost;
-    try {
-      const res = await backend.selectHost(nextHost);
-      if (res?.hosts) {
-        state.hosts = res.hosts;
-        state.selectedHostId = res.selectedHostId || nextHost;
+    state.remoteNarrators = null;
+    const priorChain = state._hostSelectWriteChain || Promise.resolve();
+    const run = async () => {
+      if ((state._hostSelectionGen || 0) !== gen) return;
+      try {
+        const res = await backend.selectHost(nextHost);
+        if ((state._hostSelectionGen || 0) !== gen) return;
+        const health = await backend.checkHealth();
+        if ((state._hostSelectionGen || 0) !== gen) return;
+        let narrators = null;
+        if (health.ready) {
+          narrators = await backend.fetchNarrators();
+          if ((state._hostSelectionGen || 0) !== gen) return;
+        }
+        if (res?.hosts) {
+          state.hosts = res.hosts;
+          state.selectedHostId = res.selectedHostId || nextHost;
+        }
+        state.health = health;
+        state.remoteNarrators = narrators;
+      } catch (err) {
+        if ((state._hostSelectionGen || 0) !== gen) return;
+        state.hostModalStatus = err.message;
       }
-      state.health = await backend.checkHealth();
-      if (state.health.ready) {
-        state.remoteNarrators = await backend.fetchNarrators();
+      ensureHostOperationPoller();
+      const sel = getSelectedHost();
+      if (state.selectedFile && (sel.readyForConversion || sel.state === 'ready')) {
+        analyzeBook();
+      } else {
+        render();
       }
-    } catch (err) {
-      state.hostModalStatus = err.message;
-    }
-    ensureHostOperationPoller();
-    const sel = getSelectedHost();
-    if (state.selectedFile && (sel.readyForConversion || sel.state === 'ready')) {
-      analyzeBook();
-    } else {
-      render();
-    }
+    };
+    const next = priorChain.then(run, run);
+    state._hostSelectWriteChain = next.then(() => undefined, () => undefined);
+    return next;
   };
 
   const triggerHostProvision = async (hostId) => {
@@ -3330,25 +3615,25 @@ function bindEvents() {
 
   document.getElementById('host-select')?.addEventListener('change', (e) => {
     void selectProcessingHost(e.currentTarget.value);
-  });
+  }, { signal: bindSignal });
 
   document.getElementById('switch-remote-host-btn')?.addEventListener('click', (e) => {
     const target = e.currentTarget.dataset.hostId;
     if (target) void selectProcessingHost(target);
-  });
+  }, { signal: bindSignal });
 
   document.getElementById('open-hosts-modal-btn')?.addEventListener('click', () => {
     void openHostsModal({ addRemote: false });
-  });
+  }, { signal: bindSignal });
 
   document.getElementById('add-remote-quick-btn')?.addEventListener('click', () => {
     void openHostsModal({ addRemote: true });
-  });
+  }, { signal: bindSignal });
 
   document.getElementById('toggle-inline-diag-btn')?.addEventListener('click', () => {
     state.inlineDiagnosticsOpen = !state.inlineDiagnosticsOpen;
     render();
-  });
+  }, { signal: bindSignal });
 
   document.getElementById('inline-host-action-btn')?.addEventListener('click', (e) => {
     const hid = e.currentTarget.dataset.hostId || state.selectedHostId;
@@ -3362,7 +3647,7 @@ function bindEvents() {
     } else {
       void backend.testHost(hid).then(() => refreshHostsAndHealth());
     }
-  });
+  }, { signal: bindSignal });
 
   document.getElementById('inline-cancel-provision-btn')?.addEventListener('click', async (e) => {
     const hid = e.currentTarget.dataset.hostId || state.selectedHostId;
@@ -3370,29 +3655,29 @@ function bindEvents() {
     if (res?.hosts) state.hosts = res.hosts;
     state.health = await backend.checkHealth();
     render();
-  });
+  }, { signal: bindSignal });
 
   document.getElementById('inline-retry-host-btn')?.addEventListener('click', async (e) => {
     const hid = e.currentTarget.dataset.hostId || state.selectedHostId;
     await backend.testHost(hid).catch(() => null);
     await refreshHostsAndHealth();
-  });
+  }, { signal: bindSignal });
 
   document.getElementById('modal-install-local-btn')?.addEventListener('click', () => {
     void triggerHostProvision('local');
-  });
+  }, { signal: bindSignal });
 
-  document.getElementById('hosts-qualify-btn')?.addEventListener('click', handleRunQualification);
-  document.getElementById('inline-enable-4bit-btn')?.addEventListener('click', handleOpenEnableLowMemory4Bit);
-  document.getElementById('hosts-enable-4bit-btn')?.addEventListener('click', handleOpenEnableLowMemory4Bit);
+  document.getElementById('hosts-qualify-btn')?.addEventListener('click', handleRunQualification, { signal: bindSignal });
+  document.getElementById('inline-enable-4bit-btn')?.addEventListener('click', handleOpenEnableLowMemory4Bit, { signal: bindSignal });
+  document.getElementById('hosts-enable-4bit-btn')?.addEventListener('click', handleOpenEnableLowMemory4Bit, { signal: bindSignal });
   document.getElementById('confirm-4bit-cancel-btn')?.addEventListener('click', () => {
     state.modal = state.confirm4BitReturnModal;
     state.confirm4BitReturnModal = null;
     render();
-  });
+  }, { signal: bindSignal });
   document.getElementById('confirm-4bit-proceed-btn')?.addEventListener('click', () => {
     void handleConfirmEnableLowMemory4Bit();
-  });
+  }, { signal: bindSignal });
   document.getElementById('open-voice-dsp-modal-btn')?.addEventListener('click', () => {
     state.voiceDspConsent = false;
     state.voiceDspInstalling = false;
@@ -3400,17 +3685,17 @@ function bindEvents() {
     state.voiceDspStatus = null;
     state.modal = 'install-voice-dsp';
     render();
-  });
+  }, { signal: bindSignal });
   document.getElementById('voice-dsp-consent-cb')?.addEventListener('change', (e) => {
     state.voiceDspConsent = Boolean(e.currentTarget.checked);
     render();
-  });
+  }, { signal: bindSignal });
   document.getElementById('voice-dsp-cancel-btn')?.addEventListener('click', () => {
     state.modal = null;
     state.voiceDspError = null;
     state.voiceDspStatus = null;
     render();
-  });
+  }, { signal: bindSignal });
   document.getElementById('voice-dsp-install-btn')?.addEventListener('click', async () => {
     if (!state.voiceDspConsent || state.voiceDspInstalling) return;
     state.voiceDspInstalling = true;
@@ -3432,25 +3717,25 @@ function bindEvents() {
       state.voiceDspInstalling = false;
       render();
     }
-  });
+  }, { signal: bindSignal });
   document.getElementById('refresh-interface-btn')?.addEventListener('click', () => {
     void handleRefreshInterface();
-  });
-  document.getElementById('inline-retry-samples-btn')?.addEventListener('click', handleRetrySamples);
-  document.getElementById('hosts-retry-samples-btn')?.addEventListener('click', handleRetrySamples);
+  }, { signal: bindSignal });
+  document.getElementById('inline-retry-samples-btn')?.addEventListener('click', handleRetrySamples, { signal: bindSignal });
+  document.getElementById('hosts-retry-samples-btn')?.addEventListener('click', handleRetrySamples, { signal: bindSignal });
 
   document.querySelectorAll('.host-select-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
       const hid = btn.dataset.hostId;
       if (hid) void selectProcessingHost(hid);
-    });
+    }, { signal: bindSignal });
   });
 
   document.querySelectorAll('.host-provision-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
       const hid = btn.dataset.hostId;
       if (hid) void triggerHostProvision(hid);
-    });
+    }, { signal: bindSignal });
   });
 
   document.querySelectorAll('.host-cancel-op-btn').forEach((btn) => {
@@ -3461,7 +3746,7 @@ function bindEvents() {
       if (res?.hosts) state.hosts = res.hosts;
       state.hostModalStatus = 'Setup paused. Partial files were preserved so you can resume anytime.';
       render();
-    });
+    }, { signal: bindSignal });
   });
 
   document.querySelectorAll('.host-diag-btn').forEach((btn) => {
@@ -3469,7 +3754,7 @@ function bindEvents() {
       const hid = btn.dataset.hostId;
       state.hostDiagnosticsOpenId = state.hostDiagnosticsOpenId === hid ? null : hid;
       render();
-    });
+    }, { signal: bindSignal });
   });
 
   document.querySelectorAll('.host-test-btn').forEach((btn) => {
@@ -3484,7 +3769,7 @@ function bindEvents() {
         state.hostModalStatus = err.message;
       }
       await refreshHostsAndHealth();
-    });
+    }, { signal: bindSignal });
   });
 
   document.querySelectorAll('.host-remove-btn').forEach((btn) => {
@@ -3502,7 +3787,7 @@ function bindEvents() {
         state.hostModalStatus = err.message;
       }
       render();
-    });
+    }, { signal: bindSignal });
   });
 
   document.getElementById('show-add-remote-btn')?.addEventListener('click', async () => {
@@ -3512,7 +3797,7 @@ function bindEvents() {
       state.sshDiscovery = await backend.discoverRemoteSsh();
     }
     render();
-  });
+  }, { signal: bindSignal });
 
   document.querySelectorAll('.ssh-alias-chip').forEach((chip) => {
     chip.addEventListener('click', () => {
@@ -3522,7 +3807,7 @@ function bindEvents() {
       state.remoteDraft.prepared = null;
       state.remoteDraft.error = null;
       render();
-    });
+    }, { signal: bindSignal });
   });
 
   document.getElementById('remote-prepare-form')?.addEventListener('submit', async (e) => {
@@ -3543,7 +3828,7 @@ function bindEvents() {
       state.remoteDraft.checking = false;
       render();
     }
-  });
+  }, { signal: bindSignal });
 
   document.getElementById('copy-pairing-key-btn')?.addEventListener('click', async () => {
     const key = state.remoteDraft.prepared?.pairingPublicKey || state.sshDiscovery.pairingPublicKey || '';
@@ -3555,7 +3840,7 @@ function bindEvents() {
     }
     state.hostModalStatus = 'Copied Studio SSH public key to clipboard. Add it to ~/.ssh/authorized_keys on the remote Mac.';
     render();
-  });
+  }, { signal: bindSignal });
 
   document.getElementById('remote-trust-connect-btn')?.addEventListener('click', async () => {
     const prep = state.remoteDraft.prepared;
@@ -3593,7 +3878,7 @@ function bindEvents() {
       state.remoteDraft.checking = false;
       render();
     }
-  });
+  }, { signal: bindSignal });
 
   document.getElementById('narrator-select')?.addEventListener('change', (e) => {
     state.narrator = e.currentTarget.value;
@@ -3603,7 +3888,7 @@ function bindEvents() {
     } else {
       render();
     }
-  });
+  }, { signal: bindSignal });
 
   document.getElementById('preview-narrator-btn')?.addEventListener('click', () => {
     const url = backend.getNarratorPreviewUrl(state.language, state.narrator);
@@ -3620,72 +3905,104 @@ function bindEvents() {
     previewAudio.addEventListener('ended', () => {
       state.previewStatus = null;
       render();
-    });
+    }, { signal: bindSignal });
     previewAudio.addEventListener('error', () => {
       state.previewStatus = 'Narrator preview unavailable from backend.';
       render();
-    });
+    }, { signal: bindSignal });
     previewAudio.play().catch(() => {
-      state.previewStatus = 'Narrator preview playback blocked or unavailable.';
+      state.previewStatus = 'Narrator preview playback block, { signal: bindSignal }ed or unavailable.';
       render();
     });
   });
 
-  document.getElementById('start-convert-btn')?.addEventListener('click', startConversion);
+  document.getElementById('start-convert-btn')?.addEventListener('click', startConversion, { signal: bindSignal });
   document.getElementById('retry-convert-analysis-btn')?.addEventListener('click', () => {
     if (state.selectedFile) analyzeBook();
     else if (state.bookAnalysis?.jobId) analyzeBook(state.bookAnalysis.jobId);
-  });
+  }, { signal: bindSignal });
   document.getElementById('review-confirmation')?.addEventListener('change', (event) => {
     document.getElementById('approve-review-btn').disabled = !event.currentTarget.checked;
-  });
+  }, { signal: bindSignal });
   document.getElementById('approve-review-btn')?.addEventListener('click', async (event) => {
+    const op = state.dialogOperation || null;
     const id = state.jobReviewId;
     const evidenceSha256 = state.jobReview?.reviewEvidenceSha256;
     if (!id || !evidenceSha256 || !document.getElementById('review-confirmation')?.checked) return;
     event.currentTarget.disabled = true;
     try {
-      const job = await backend.analysisRequest(`/jobs/${encodeURIComponent(id)}/accept-review`, {
+      const reviewHost = op?.hostId || state.jobHostId || state.bookAnalysis?.hostId || state.selectedHostId || null;
+      const hostQuery = reviewHost ? `?hostId=${encodeURIComponent(reviewHost)}` : '';
+      const job = await backend.analysisRequest(`/jobs/${encodeURIComponent(id)}/accept-review${hostQuery}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ accept: true, evidenceSha256 }),
+        body: JSON.stringify({ accept: true, evidenceSha256, ...(reviewHost ? { hostId: reviewHost } : {}) }),
       });
+      if (op && state.dialogOperation !== op) return;
       restoreJob(job);
     } catch (error) {
+      if (op && state.dialogOperation !== op) return;
       state.jobError = error.message;
       render();
     }
-  });
+  }, { signal: bindSignal });
   document.getElementById('resume-job-btn')?.addEventListener('click', async () => {
+    const op = state.dialogOperation || null;
     const id = state.interruptedJobId;
     state.interruptedJobId = null;
     render();
     try {
-      const job = await backend.analysisRequest(`/jobs/${encodeURIComponent(id)}/resume`, { method: 'POST' });
+      const resumeHost = op?.hostId || state.jobHostId || state.bookAnalysis?.hostId || state.selectedHostId || null;
+      const hostQuery = resumeHost ? `?hostId=${encodeURIComponent(resumeHost)}` : '';
+      const job = await backend.analysisRequest(`/jobs/${encodeURIComponent(id)}/resume${hostQuery}`, { method: 'POST' });
+      if (op && state.dialogOperation !== op) return;
       restoreJob(job);
     } catch (error) {
+      if (op && state.dialogOperation !== op) return;
       state.interruptedJobId = id;
       state.jobError = error.message;
       render();
     }
-  });
+  }, { signal: bindSignal });
 
-  // My Audiobooks Explorer interactions
+  // My Audiobooks Explorer interactions (keyed by hostId::jobId)
   document.querySelectorAll('.explorer-book-row').forEach((row) => {
     row.addEventListener('click', () => {
-      state.explorerSelectedBookId = row.dataset.bookId;
+      const rawKey = row.dataset.bookKey || row.dataset.bookId;
+      state.explorerSelectedBookId = row.dataset.hostId && rawKey && !rawKey.includes('::')
+        ? jobIdentityKey({ id: rawKey, hostId: row.dataset.hostId })
+        : rawKey;
       state.explorerNotice = null;
       render();
-    });
+    }, { signal: bindSignal });
   });
   document.querySelectorAll('.explorer-action-btn').forEach((btn) => {
     btn.addEventListener('click', async () => {
-      const book = state.library.find((b) => b.id === state.explorerSelectedBookId) || state.library[0];
-      if (!book) return;
+      const key = state.explorerSelectedBookId;
+      let book = key ? state.library.find((b) => jobIdentityKey(b) === key) : null;
+      if (!book && key) {
+        const matches = state.library.filter((b) => b.id === key);
+        if (matches.length === 1) {
+          book = matches[0];
+        } else if (matches.length > 1) {
+          const preferredHost = (state.bookAnalysis?.jobId === key && state.bookAnalysis?.hostId)
+            || state.jobHostId
+            || state.selectedHostId;
+          book = matches.find((b) => (b.hostId || 'local') === preferredHost) || null;
+        }
+      }
+      if (!book && !key) {
+        book = state.library[0] || null;
+      }
+      if (!book) {
+        state.explorerSelectedBookId = null;
+        render();
+        return;
+      }
       const res = await backend.runLibraryAction(book, btn.dataset.libAction);
       state.explorerNotice = res.message;
       render();
-    });
+    }, { signal: bindSignal });
   });
 
   // Virtual Documents & Notepad interactions
@@ -3693,18 +4010,18 @@ function bindEvents() {
     state.showHiddenFiles = e.target.checked;
     localStorage.setItem('as98_show_hidden', state.showHiddenFiles ? '1' : '0');
     render();
-  });
+  }, { signal: bindSignal });
   document.querySelectorAll('.open-virtual-file-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
       state.notepadFileId = btn.dataset.fileId;
       state.modal = 'notepad';
       render();
-    });
+    }, { signal: bindSignal });
   });
   document.getElementById('notepad-back-docs')?.addEventListener('click', () => {
     state.modal = 'documents';
     render();
-  });
+  }, { signal: bindSignal });
 
   // Library -> Physical Media & Job History actions (keyed by hostId::jobId)
   document.querySelectorAll('.open-media-btn').forEach((btn) => {
@@ -3712,14 +4029,14 @@ function bindEvents() {
       state.mediaBookId = btn.dataset.bookId;
       state.modal = 'media';
       render();
-    });
+    }, { signal: bindSignal });
   });
   document.querySelectorAll('.open-job-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
       const targetKey = btn.dataset.jobKey;
       const found = state.allJobs.find((j) => jobIdentityKey(j) === targetKey);
       if (found) restoreJob(found);
-    });
+    }, { signal: bindSignal });
   });
   document.querySelectorAll('.archive-job-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -3733,7 +4050,7 @@ function bindEvents() {
         }
         render();
       }
-    });
+    }, { signal: bindSignal });
   });
   document.querySelectorAll('.unarchive-job-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -3745,7 +4062,7 @@ function bindEvents() {
         // ignore storage quota errors
       }
       render();
-    });
+    }, { signal: bindSignal });
   });
 
   // Themes, Wallpaper & Display
@@ -3754,27 +4071,26 @@ function bindEvents() {
       state.themeId = btn.dataset.themeId;
       applyTheme(state.themeId);
       render();
-    });
+    }, { signal: bindSignal });
   });
   document.getElementById('wallpaper-select')?.addEventListener('change', (e) => {
     state.wallpaperId = e.target.value;
     applyWallpaper(state.wallpaperId);
-    render();
-  });
+  }, { signal: bindSignal });
   document.getElementById('show-hidden-toggle')?.addEventListener('change', (e) => {
     state.showHiddenFiles = e.target.checked;
     localStorage.setItem('as98_show_hidden', state.showHiddenFiles ? '1' : '0');
-  });
+  }, { signal: bindSignal });
   document.getElementById('reduce-motion-toggle')?.addEventListener('change', (e) => {
     state.reduceMotion = e.target.checked;
     localStorage.setItem('as98_reduce_motion', state.reduceMotion ? '1' : '0');
     applyMotionPreference();
-    render();
-  });
+    if (dreamRenderer) dreamRenderer.setReduceMotion(state.reduceMotion);
+  }, { signal: bindSignal });
   document.getElementById('auto-close-toggle')?.addEventListener('change', (e) => {
     state.autoCloseAfterDelivery = e.target.checked;
     localStorage.setItem('as98_auto_close', state.autoCloseAfterDelivery ? '1' : '0');
-  });
+  }, { signal: bindSignal });
 
   // Connection error banner actions
   document.getElementById('banner-retry-conn-btn')?.addEventListener('click', async () => {
@@ -3785,7 +4101,7 @@ function bindEvents() {
     await refreshHostsAndHealth();
     if (state.health.controllerConnected) state.connectionError = null;
     render();
-  });
+  }, { signal: bindSignal });
   document.getElementById('banner-diagnostics-btn')?.addEventListener('click', async () => {
     if (window.__STUDIO98_NATIVE__) {
       const report = await window.__STUDIO98_NATIVE__.invoke('runDiagnostics');
@@ -3795,32 +4111,34 @@ function bindEvents() {
     }
     state.diagnosticsReport = JSON.stringify(state.health.diagnostics || state.health, null, 2);
     render();
-  });
+  }, { signal: bindSignal });
 
   // Conversion dialog controls
   document.getElementById('toggle-logs-btn')?.addEventListener('click', () => {
     state.logsExpanded = !state.logsExpanded;
     render();
-  });
+  }, { signal: bindSignal });
   document.getElementById('toggle-dream-btn')?.addEventListener('click', () => {
     state.dreamModeOpen = !state.dreamModeOpen;
     render();
-  });
+  }, { signal: bindSignal });
   document.getElementById('dream-scene-select')?.addEventListener('change', (e) => {
     state.dreamScene = e.target.value;
     if (dreamRenderer) dreamRenderer.setScene(state.dreamScene);
-  });
+  }, { signal: bindSignal });
   document.getElementById('pause-autoclose-btn')?.addEventListener('click', () => {
     clearAutoCloseTimer();
     render();
-  });
+  }, { signal: bindSignal });
   document.getElementById('delivery-open-finder-btn')?.addEventListener('click', async () => {
     if (!state.jobResult) return;
     await backend.runLibraryAction(state.jobResult, 'open-finder');
-  });
+  }, { signal: bindSignal });
   // Closing dialog via X disconnects local listener WITHOUT cancelling the remote synthesis job
   const disconnectDialog = () => {
-    backend.disconnectStream();
+    const op = state.dialogOperation || null;
+    backend.disconnectStream(op);
+    state.dialogOperation = null;
     clearAutoCloseTimer();
     state.jobRunning = false;
     state.jobOpen = false;
@@ -3829,82 +4147,170 @@ function bindEvents() {
   };
   // Explicit Cancel button sends POST /api/v1/jobs/:id/cancel when running
   const cancelOrDone = async () => {
-    if (state.jobRunning) {
-      await backend.cancelActiveJob();
-    } else {
-      backend.disconnectStream();
+    const op = state.dialogOperation || null;
+    const ownsDialog = () => (!op || state.dialogOperation === op);
+    const closeOwnedDialog = () => {
+      if (!ownsDialog()) return;
+      clearAutoCloseTimer();
+      state.jobRunning = false;
+      state.jobOpen = false;
+      state.dreamModeOpen = false;
+      render();
+    };
+    if (!state.jobRunning) {
+      backend.disconnectStream(op);
+      closeOwnedDialog();
+      return;
     }
-    clearAutoCloseTimer();
-    state.jobRunning = false;
-    state.jobOpen = false;
-    state.dreamModeOpen = false;
-    render();
+    const cancelHost = op?.hostId || state.jobHostId || backend.activeHostId || state.bookAnalysis?.hostId || state.selectedHostId || null;
+    try {
+      const receipt = await backend.cancelActiveJob({ hostId: cancelHost });
+      if (!ownsDialog()) return;
+      if (receipt?.status === 'stale') return;
+      if (receipt?.status === 'cancel_pending') {
+        state.jobStageLabel = 'Cancelling conversion...';
+        render();
+        if (receipt.completion) {
+          const settled = await receipt.completion;
+          if (!ownsDialog()) return;
+          if (settled?.status === 'cancelled') {
+            closeOwnedDialog();
+          }
+        }
+        return;
+      }
+      const replyStatus = String(receipt?.status || '');
+      if (ACTIVE_JOB_STATUSES.has(replyStatus)) {
+        state.jobStageLabel = receipt?.cancelRequested ? 'Cancelling conversion...' : state.jobStageLabel;
+        render();
+        return;
+      }
+      if (replyStatus === 'needs_review' || replyStatus === 'review_required') {
+        state.jobRunning = false;
+        state.jobReview = receipt.verification || state.jobReview;
+        state.jobReviewId = receipt.jobId || op?.jobId || state.jobReviewId;
+        state.jobHostId = receipt.hostId || op?.hostId || state.jobHostId;
+        state.jobError = receipt.error?.message || 'Review the flagged audio before approving delivery.';
+        render();
+        return;
+      }
+      if (replyStatus === 'cancelled' && (!op || op.terminal)) {
+        closeOwnedDialog();
+        return;
+      }
+      render();
+    } catch (err) {
+      if (!ownsDialog()) return;
+      state.jobError = err?.message || 'Unable to cancel conversion.';
+      render();
+    }
   };
-  document.getElementById('close-job-btn')?.addEventListener('click', disconnectDialog);
-  document.getElementById('cancel-or-done-btn')?.addEventListener('click', cancelOrDone);
+  document.getElementById('close-job-btn')?.addEventListener('click', disconnectDialog, { signal: bindSignal });
+  document.getElementById('cancel-or-done-btn')?.addEventListener('click', cancelOrDone, { signal: bindSignal });
   document.getElementById('open-result-media-btn')?.addEventListener('click', () => {
     clearAutoCloseTimer();
     state.jobOpen = false;
-    state.mediaBookId = state.jobResult.id;
+    state.mediaBookId = state.jobResult
+      ? jobIdentityKey({ hostId: state.jobResult.hostId || state.jobHostId || 'local', jobId: state.jobResult.id })
+      : null;
     state.modal = 'media';
     render();
-  });
+  }, { signal: bindSignal });
 
   // Modal close & Chapter Inspector controls
   document.getElementById('close-modal-btn')?.addEventListener('click', () => {
     state.modal = null;
     render();
-  });
+  }, { signal: bindSignal });
   // Discreet secrets from About
   document.getElementById('open-splash-secret')?.addEventListener('click', () => {
     state.modal = 'splash';
     render();
-  });
+  }, { signal: bindSignal });
   document.getElementById('splash-enter-btn')?.addEventListener('click', () => {
     state.modal = null;
     render();
-  });
+  }, { signal: bindSignal });
   document.getElementById('open-archives-secret')?.addEventListener('click', () => {
     state.modal = 'archives';
     render();
-  });
+  }, { signal: bindSignal });
   document.getElementById('open-mall-secret')?.addEventListener('click', () => {
     state.modal = 'mall';
     render();
-  });
+  }, { signal: bindSignal });
   document.getElementById('open-website-secret')?.addEventListener('click', () => {
     state.visitorCount += 1;
     localStorage.setItem('as98_visitors', String(state.visitorCount));
     state.websiteSubpage = 'home';
     state.modal = 'website';
     render();
-  });
+  }, { signal: bindSignal });
 
   // Archives item selector
   document.querySelectorAll('.archive-item-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
       state.archiveDocId = btn.dataset.docId;
       render();
-    });
+    }, { signal: bindSignal });
   });
 
-  // Physical Media controls
+  // Abandoned Mall wing switcher
+  document.querySelectorAll('.mall-wing-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.mallWing = btn.dataset.wingId;
+      render();
+    }, { signal: bindSignal });
+  });
+
+  // Physical Media controls (in-place atomic canvas updates — zero DOM teardown / zero flicker)
+  const updatePhysicalMediaInPlace = () => {
+    const canvas = document.getElementById('physical-media-canvas');
+    const stage = document.getElementById('physical-media-stage');
+    const book = state.mediaBookId
+      ? (state.library.find((b) => jobIdentityKey(b) === state.mediaBookId) || null)
+      : null;
+    const editions = getMediaEditions(state.mediaFormat);
+    const activeEditionId = state.mediaEditionsByFormat[state.mediaFormat] || editions[0].id;
+    const dims = getMediaCanvasDimensions(state.mediaFormat);
+    if (stage) stage.dataset.orientation = dims.orientation;
+    const modalTitle = document.querySelector('#modal-backdrop .win98-titlebar-title');
+    if (modalTitle && book) modalTitle.textContent = `Physical Media Generator — ${book.title}`;
+    if (canvas && book) renderPhysicalMediaCanvas(canvas, book, state.mediaFormat, activeEditionId);
+  };
+
   document.getElementById('media-book-select')?.addEventListener('change', (e) => {
     state.mediaBookId = e.target.value;
-    render();
-  });
+    updatePhysicalMediaInPlace();
+  }, { signal: bindSignal });
   document.getElementById('media-format-select')?.addEventListener('change', (e) => {
     state.mediaFormat = e.target.value;
-    render();
-  });
+    const editionSel = document.getElementById('media-edition-select');
+    const editions = getMediaEditions(state.mediaFormat);
+    const activeEditionId = state.mediaEditionsByFormat[state.mediaFormat] || editions[0].id;
+    if (editionSel) {
+      editionSel.innerHTML = editions
+        .map((ed) => `<option value="${ed.id}" ${ed.id === activeEditionId ? 'selected' : ''}>${escapeHtml(ed.name)}</option>`)
+        .join('');
+    }
+    updatePhysicalMediaInPlace();
+  }, { signal: bindSignal });
+  document.getElementById('media-edition-select')?.addEventListener('change', (e) => {
+    state.mediaEditionsByFormat[state.mediaFormat] = e.target.value;
+    updatePhysicalMediaInPlace();
+  }, { signal: bindSignal });
   document.getElementById('export-media-png-btn')?.addEventListener('click', () => {
     const canvas = document.getElementById('physical-media-canvas');
-    const book = state.library.find((b) => b.id === state.mediaBookId) || state.library[0];
+    const book = state.mediaBookId
+      ? (state.library.find((b) => jobIdentityKey(b) === state.mediaBookId) || null)
+      : null;
     if (canvas && book) {
       const slug = safeSlug(book.title).toLowerCase();
-      exportCanvasAsPng(canvas, `${slug}-${state.mediaFormat}.png`);
+      const duplicateId = state.library.filter((b) => b.id === book.id).length > 1;
+      const hostTag = duplicateId && book.hostId ? `-${safeSlug(book.hostId).toLowerCase()}` : '';
+      exportCanvasAsPng(canvas, `${slug}${hostTag}-${state.mediaFormat}.png`);
     }
-  });
+  }, { signal: bindSignal });
 
   // Last Website guestbook & offline navigation
   document.getElementById('guestbook-form')?.addEventListener('submit', (e) => {
@@ -3914,7 +4320,7 @@ function bindEvents() {
     if (!msg) return;
     state.guestbook.unshift({ name: 'Visitor', date: '1998-11-01', message: msg });
     render();
-  });
+  }, { signal: bindSignal });
   document.querySelectorAll('.web-nav-link').forEach((btn) => {
     btn.addEventListener('click', () => {
       const target = btn.dataset.target;
@@ -3924,7 +4330,7 @@ function bindEvents() {
         state.modal = target;
       }
       render();
-    });
+    }, { signal: bindSignal });
   });
 }
 
@@ -3955,7 +4361,7 @@ function changeLanguage(language) {
   }
 }
 
-async function analyzeBook(jobId = null) {
+async function analyzeBook(jobId = null, hostId = null) {
   invalidateAnalysis();
   const controller = new AbortController();
   analysisRequest = controller;
@@ -3968,7 +4374,7 @@ async function analyzeBook(jobId = null) {
   try {
     if (!backend.apiBase) throw new Error('Connect to the Studio backend to analyze the book.');
     const result = jobId
-      ? await backend.fetchBookAnalysis(jobId, controller.signal)
+      ? await backend.fetchBookAnalysis(jobId, controller.signal, { hostId: hostId || state.selectedHostId })
       : await backend.stageBook(state.selectedFile, state.language, controller.signal, {
           ...state.metadataOverrides,
           narrator: state.narrator,
@@ -4015,26 +4421,58 @@ function handleFileSelected(file) {
 }
 
 async function refreshHostsAndHealth() {
+  if (state._hostRefreshInFlight) return;
+  state._hostRefreshInFlight = true;
+  const gen = (state._hostSelectionGen || 0);
+  const prevHostId = state.selectedHostId;
   const prevReady = getSelectedHost().state === 'ready';
-  state.health = await backend.checkHealth();
-  if (state.health.controllerConnected) {
-    state.isStartingBroker = false;
-    state.connectionError = null;
-    const hostsRes = await backend.fetchHosts();
-    if (hostsRes?.hosts) {
-      state.hosts = hostsRes.hosts;
-      state.selectedHostId = hostsRes.selectedHostId || state.health.hostId || 'local';
+  const hostPollSignature = () => {
+    try {
+      return JSON.stringify({
+        health: state.health,
+        hosts: state.hosts,
+        selectedHostId: state.selectedHostId,
+        remoteNarrators: state.remoteNarrators,
+        isStartingBroker: state.isStartingBroker,
+        connectionError: state.connectionError,
+      });
+    } catch {
+      return String(Date.now());
     }
-    if (!state.remoteNarrators) {
-      state.remoteNarrators = await backend.fetchNarrators();
+  };
+  const prevSignature = hostPollSignature();
+  try {
+    const health = await backend.checkHealth();
+    if ((state._hostSelectionGen || 0) !== gen) return;
+    state.health = health;
+    if (state.health.controllerConnected) {
+      state.isStartingBroker = false;
+      state.connectionError = null;
+      const hostsRes = await backend.fetchHosts();
+      if ((state._hostSelectionGen || 0) !== gen) return;
+      if (hostsRes?.hosts) {
+        state.hosts = hostsRes.hosts;
+        state.selectedHostId = hostsRes.selectedHostId || state.health.hostId || 'local';
+      }
+      const nowReady = getSelectedHost().state === 'ready';
+      const hostOrReadyChanged = state.selectedHostId !== prevHostId || nowReady !== prevReady;
+      if (!state.remoteNarrators || hostOrReadyChanged) {
+        const narrators = await backend.fetchNarrators();
+        if ((state._hostSelectionGen || 0) !== gen) return;
+        state.remoteNarrators = narrators;
+      }
     }
+    const nowReady = getSelectedHost().state === 'ready';
+    if (!prevReady && nowReady && state.selectedFile && state.analysisStatus !== 'analyzing' && state.analysisStatus !== 'ready') {
+      void analyzeBook();
+      return;
+    }
+    if (hostPollSignature() !== prevSignature) {
+      render();
+    }
+  } finally {
+    state._hostRefreshInFlight = false;
   }
-  const nowReady = getSelectedHost().state === 'ready';
-  if (!prevReady && nowReady && state.selectedFile && state.analysisStatus !== 'analyzing' && state.analysisStatus !== 'ready') {
-    void analyzeBook();
-    return;
-  }
-  render();
 }
 
 function hasActiveHostOperation() {
@@ -4054,6 +4492,7 @@ function ensureHostOperationPoller() {
 }
 
 async function openHostsModal({ addRemote = false } = {}) {
+  const gen = (state._hostSelectionGen || 0);
   state.hostModalStatus = null;
   state.modal = 'hosts';
   state.showAddRemoteForm = Boolean(addRemote);
@@ -4064,11 +4503,8 @@ async function openHostsModal({ addRemote = false } = {}) {
         backend.inspectLocalHost().catch(() => null),
         addRemote ? backend.discoverRemoteSsh() : Promise.resolve(state.sshDiscovery),
       ]);
+      if ((state._hostSelectionGen || 0) !== gen || state.modal !== 'hosts') return;
       if (inspRes?.inspection) state.localInspection = inspRes.inspection;
-      if (inspRes?.hosts) {
-        state.hosts = inspRes.hosts;
-        state.selectedHostId = inspRes.selectedHostId || state.selectedHostId;
-      }
       if (sshRes) state.sshDiscovery = sshRes;
       ensureHostOperationPoller();
       render();
@@ -4117,6 +4553,12 @@ function startConversion() {
   state.jobLogs = [];
   render();
 
+  const targetHostId = state.bookAnalysis?.hostId || state.selectedHostId || 'local';
+  const op = typeof backend.beginOperation === 'function'
+    ? backend.beginOperation({ hostId: targetHostId, uploadId: state.bookAnalysis?.jobId || null })
+    : { hostId: targetHostId };
+  state.dialogOperation = op;
+  state.jobHostId = targetHostId;
   backend.startJob(
     {
       uploadId: state.bookAnalysis?.jobId,
@@ -4126,9 +4568,12 @@ function startConversion() {
       author: state.bookAuthor || 'Unknown Author',
       chapters: includedChapters,
       language: profile.language,
+      hostId: targetHostId,
+      narrator: state.narrator,
     },
     {
       onProgress(p) {
+        if (state.dialogOperation !== op) return;
         updateJobQuality(p);
         state.jobProgress = p.progress;
         state.jobStageKey = p.stageKey || 'synthesize';
@@ -4144,10 +4589,12 @@ function startConversion() {
         render();
       },
       onLog(line) {
+        if (state.dialogOperation !== op) return;
         state.jobLogs.push(line);
         if (state.logsExpanded) render();
       },
       async onComplete(result) {
+        if (state.dialogOperation !== op) return;
         const isVerified = Boolean(result && (result.verified === true || result.status === 'completed_verified'));
         state.jobRunning = false;
         state.jobStageKey = 'deliver';
@@ -4158,6 +4605,7 @@ function startConversion() {
         updateJobQuality(result?.verification);
         state.jobResult = result;
         const lib = await backend.fetchLibrary();
+        if (state.dialogOperation !== op) return;
         state.library = lib.items;
 
         // Only notify & auto-close after verified local delivery (never on incomplete/failed delivery)
@@ -4171,6 +4619,10 @@ function startConversion() {
           if (state.autoCloseAfterDelivery) {
             state.autoCloseCountdown = 5;
             autoCloseTimer = setInterval(() => {
+              if (state.dialogOperation !== op) {
+                clearAutoCloseTimer();
+                return;
+              }
               state.autoCloseCountdown -= 1;
               if (state.autoCloseCountdown <= 0) {
                 clearAutoCloseTimer();
@@ -4187,6 +4639,21 @@ function startConversion() {
         render();
       },
       onError(err) {
+        if (state.dialogOperation !== op) return;
+        if (err?.status === 'cancelled') {
+          clearAutoCloseTimer();
+          state.jobRunning = false;
+          state.jobOpen = false;
+          state.dreamModeOpen = false;
+          render();
+          return;
+        }
+        if (err?.cancelFailed) {
+          state.jobError = err.message || String(err);
+          state.jobLogs.push(`[ERROR] ${state.jobError}`);
+          render();
+          return;
+        }
         state.jobRunning = false;
         state.jobSubState = err.diagnostics?.manualInterventionRequired ? 'manual_intervention_required' : null;
         if (err.diagnostics?.manualInterventionRequired) {
@@ -4202,7 +4669,8 @@ function startConversion() {
         state.logsExpanded = true;
         render();
       },
-    }
+    },
+    { operation: op }
   );
 }
 
@@ -4231,8 +4699,34 @@ function escapeHtml(str) {
     .replace(/"/g, '&quot;');
 }
 
+// Track active native <select> interaction so background updates never close open dropdowns
+document.addEventListener('mousedown', (e) => {
+  if (e.target?.tagName === 'SELECT') {
+    e.target.dataset.selectOpen = '1';
+  }
+}, true);
+document.addEventListener('focusin', (e) => {
+  if (e.target?.tagName === 'SELECT') {
+    e.target.dataset.selectOpen = '1';
+  }
+});
+document.addEventListener('change', (e) => {
+  if (e.target?.tagName === 'SELECT') {
+    delete e.target.dataset.selectOpen;
+  }
+}, true);
+document.addEventListener('focusout', (e) => {
+  if (e.target?.tagName === 'SELECT') {
+    delete e.target.dataset.selectOpen;
+  }
+});
+
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
+    if (e.target?.tagName === 'SELECT') {
+      delete e.target.dataset.selectOpen;
+      return;
+    }
     if (state.contextMenu) {
       state.contextMenu = null;
       render();
@@ -4296,9 +4790,14 @@ function restoreJob(active) {
   state.jobHostId = active.hostId || 'local';
   state.jobChapter = active.progress?.currentChapter ?? 0;
   state.jobTotalChapters = active.progress?.totalChapters ?? active.analysis?.chapterCount ?? 0;
-  void analyzeBook(active.jobId);
+  const op = typeof backend.beginOperation === 'function'
+    ? backend.beginOperation({ hostId: state.jobHostId, jobId: active.jobId })
+    : { hostId: state.jobHostId, jobId: active.jobId };
+  state.dialogOperation = op;
+  void analyzeBook(active.jobId, active.hostId || null);
   if (state.jobRunning) backend.attachToRemoteJob(active.jobId, {
     onProgress(p) {
+      if (state.dialogOperation !== op) return;
       updateJobQuality(p);
       state.jobProgress = p.progress ?? state.jobProgress;
       state.jobStageKey = p.stageKey || state.jobStageKey;
@@ -4312,21 +4811,34 @@ function restoreJob(active) {
       render();
     },
     onLog(line) {
+      if (state.dialogOperation !== op) return;
       state.jobLogs.push(line);
       if (state.logsExpanded) render();
     },
     async onComplete(result) {
+      if (state.dialogOperation !== op) return;
       state.jobRunning = false;
       state.jobProgress = 100;
       updateJobQuality(result?.verification);
       state.jobResult = result;
       const updated = await backend.fetchLibrary();
+      if (state.dialogOperation !== op) return;
       state.library = updated.items;
       const { jobs: refreshedJobs } = await backend.fetchJobs();
+      if (state.dialogOperation !== op) return;
       state.allJobs = refreshedJobs;
       render();
     },
     onError(err) {
+      if (state.dialogOperation !== op) return;
+      if (err?.status === 'cancelled') {
+        clearAutoCloseTimer();
+        state.jobRunning = false;
+        state.jobOpen = false;
+        state.dreamModeOpen = false;
+        render();
+        return;
+      }
       state.jobRunning = false;
       state.jobSubState = err.diagnostics?.manualInterventionRequired ? 'manual_intervention_required' : null;
       if (err.diagnostics?.manualInterventionRequired) {
@@ -4341,7 +4853,7 @@ function restoreJob(active) {
       state.logsExpanded = true;
       render();
     },
-  });
+  }, { hostId: active.hostId || null, operation: op });
   render();
 }
 
@@ -4397,6 +4909,9 @@ async function boot() {
   } else if (view === 'recycle') state.modal = 'recycle';
   else if (view === 'dreamscape') state.modal = 'dreamscape';
   else if (view === 'media') {
+    if (!state.mediaBookId && state.library.length) {
+      state.mediaBookId = jobIdentityKey(state.library[0]);
+    }
     state.modal = 'media';
     state.mediaFormat = params.get('format') || 'jewel-case';
   } else if (view === 'archives') state.modal = 'archives';
@@ -4406,8 +4921,9 @@ async function boot() {
     state.modal = 'website';
     state.websiteSubpage = params.get('sub') || 'home';
   } else if (view === 'oracle') {
-    state.oracleMessage = ORACLE_MESSAGES[0];
-    state.oracleIndex = 1;
+    const draw = oracleDeck.next();
+    state.oracleMessage = draw.message;
+    state.oracleEntryNumber = draw.entryNumber;
   }
 
   const connErr = params.get('connectionError');
@@ -4469,6 +4985,7 @@ async function boot() {
     }
   }
 
+  setupViewportWatchers();
   render();
   setInterval(updateClock, 30000);
 }

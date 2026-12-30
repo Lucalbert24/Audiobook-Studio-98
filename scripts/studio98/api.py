@@ -15,7 +15,9 @@ from threading import BoundedSemaphore
 import time
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
-ENGINE = "voxtral-tts-mlx"
+from studio98.version import release_descriptor
+
+ENGINE = release_descriptor()["engine"]
 
 API_VERSION = 1
 DEFAULT_MAX_UPLOAD = 64 * 1024 * 1024
@@ -65,20 +67,22 @@ ERROR_STATUS = {
     "too_large": 413, "busy": 409, "unavailable": 503, "connection_lost": 503,
     "transport_unavailable": 503, "host_not_ready": 409, "legacy_backend": 409,
     "hardware_unviable": 422, "ssh_auth_failed": 401,
+    "host_unavailable": 503, "ambiguous_job_host": 409,
     "analysis_pending": 409, "analysis_conflict": 409,
 }
 
 
 def service_error(error):
+    from studio98.text import redact_diagnostic
     code = getattr(error, "code", None)
     if isinstance(code, str):
-        return APIError(ERROR_STATUS.get(code, 422), code, str(error))
+        return APIError(ERROR_STATUS.get(code, 422), code, redact_diagnostic(error))
     if isinstance(error, (ConnectionError, TimeoutError)) or error.__class__.__name__ == "TransportError":
         return APIError(503, "transport_unavailable", "The Studio server is unavailable. Check that the server Mac is awake and Remote Login is enabled.")
     if isinstance(error, FileNotFoundError):
         return APIError(404, "not_found", "The requested job or verified file is unavailable.")
     if isinstance(error, ValueError):
-        return APIError(400, "invalid_argument", str(error))
+        return APIError(400, "invalid_argument", redact_diagnostic(error))
     return APIError(500, "internal_error", "The local API could not process this request.")
 
 
@@ -441,9 +445,17 @@ class StudioHandler(BaseHTTPRequestHandler):
         if media == "application/json" and start and not legacy:
             value = self.read_json(256 * 1024)
             ident = value.get("uploadId")
-            if set(value) - {"uploadId", "analysisSha256", "chapterSelection"} or not isinstance(ident, str) or not ID.fullmatch(ident):
+            if set(value) - {"uploadId", "analysisSha256", "chapterSelection", "hostId", "narrator"} or not isinstance(ident, str) or not ID.fullmatch(ident):
                 raise APIError(400, "invalid_job", "Provide a valid uploadId.")
             start_request = {"op": "start", "jobId": ident}
+            if "hostId" in value and value["hostId"] is not None:
+                if not isinstance(value["hostId"], str) or not value["hostId"].strip():
+                    raise APIError(400, "bad_request", "Provide a valid hostId.")
+                start_request["hostId"] = value["hostId"].strip()
+            if "narrator" in value and value["narrator"] is not None:
+                if not isinstance(value["narrator"], str) or not value["narrator"].strip():
+                    raise APIError(400, "bad_request", "Provide a valid narrator.")
+                start_request["narrator"] = value["narrator"].strip()
             if "analysisSha256" in value:
                 checksum = value["analysisSha256"]
                 if not isinstance(checksum, str) or not SHA256.fullmatch(checksum):
@@ -610,7 +622,7 @@ class StudioHandler(BaseHTTPRequestHandler):
             return
         if (method == "GET" and len(route) == 3 and route[0] == "library"
                 and route[2] == "download" and ID.fullmatch(route[1])):
-            self.download(route[1], "book", attachment=True)
+            self.download(route[1], "book", attachment=True, host_id=query.get("hostId"))
             return
         if method == "POST" and route in (["jobs"], ["uploads"]):
             self.create_job(legacy, route[0] == "jobs", query)
@@ -619,11 +631,16 @@ class StudioHandler(BaseHTTPRequestHandler):
             raise APIError(404, "not_found", "Unknown API route.")
         job = route[1]
         action = route[2] if len(route) == 3 else None
-        request = {"jobId": job}
+        host_id = query.get("hostId")
+        if host_id is not None:
+            if not isinstance(host_id, str) or not host_id.strip():
+                raise APIError(400, "bad_request", "Provide a valid hostId.")
+            host_id = host_id.strip()
+        request = {"jobId": job, **({"hostId": host_id} if host_id else {})}
         if method == "GET" and action is None:
             self.respond(200, public_job(self.rpc({"op": "get", **request})))
         elif method == "GET" and action == "events":
-            self.stream_events(job, query)
+            self.stream_events(job, query, host_id=host_id)
         elif method == "GET" and action == "logs":
             after = self.cursor(query.get("after", "0"))
             events = self.rpc({"op": "events", **request, "after": after}).get("events", [])
@@ -646,9 +663,9 @@ class StudioHandler(BaseHTTPRequestHandler):
                 request["offset"] = self.cursor(query.get("offset", "0"))
             self.respond(200, self.rpc({"op": "analysis" if action == "metadata" else action, **request}))
         elif method == "GET" and action == "cover" and not legacy:
-            self.download(job, "cover")
+            self.download(job, "cover", host_id=host_id)
         elif method == "GET" and action in {"artifact", "preview"}:
-            self.download(job, "book" if action == "artifact" else "preview")
+            self.download(job, "book" if action == "artifact" else "preview", host_id=host_id)
         elif method == "POST" and action in {"cancel", "resume", "preview", "cleanup", "reconnect"}:
             op = "get" if action == "reconnect" else action
             self.respond(200, public_job(self.rpc({"op": op, **request})))
@@ -657,24 +674,40 @@ class StudioHandler(BaseHTTPRequestHandler):
             narrator = payload.get("narrator")
             if not isinstance(narrator, str) or not narrator.strip():
                 raise APIError(400, "bad_request", "Specify a narrator preset.")
+            body_host = payload.get("hostId")
+            if body_host is not None:
+                if not isinstance(body_host, str) or not body_host.strip():
+                    raise APIError(400, "bad_request", "Provide a valid hostId.")
+                request["hostId"] = body_host.strip()
             self.respond(200, public_job(self.rpc({"op": "set-narrator", **request, "narrator": narrator.strip(),
                                                    "start": bool(payload.get("start", False))})))
         elif method == "GET" and action == "review-audio" and not legacy:
             chunk = query.get("chunk", "")
             if not re.fullmatch(r"[1-9][0-9]{0,8}", chunk):
                 raise APIError(400, "bad_request", "Specify a flagged chunk number.")
-            self.download(job, f"review-{chunk}")
+            ev_sha = query.get("evidenceSha256")
+            if ev_sha is not None and not SHA256.fullmatch(ev_sha):
+                raise APIError(400, "bad_request", "Invalid review evidence checksum.")
+            self.download(job, f"review-{chunk}", host_id=host_id, expected_evidence_sha=ev_sha)
         elif method == "POST" and action == "accept-review" and not legacy:
             acceptance = self.read_json()
             digest = acceptance.get("evidenceSha256")
-            if (set(acceptance) != {"accept", "evidenceSha256"} or acceptance["accept"] is not True
-                    or not isinstance(digest, str) or not SHA256.fullmatch(digest)):
+            allowed_keys = {"accept", "evidenceSha256", "hostId"}
+            if (set(acceptance) - allowed_keys or "accept" not in acceptance or "evidenceSha256" not in acceptance
+                    or acceptance["accept"] is not True or not isinstance(digest, str) or not SHA256.fullmatch(digest)):
                 raise APIError(400, "bad_request", "Explicit review acceptance and the evidence checksum are required.")
-            result = self.rpc({"op": "accept-review", **request, **acceptance})
+            if "hostId" in acceptance and acceptance["hostId"] is not None:
+                if not isinstance(acceptance["hostId"], str) or not acceptance["hostId"].strip():
+                    raise APIError(400, "bad_request", "Provide a valid hostId.")
+                request["hostId"] = acceptance["hostId"].strip()
+            result = self.rpc({"op": "accept-review", **request, "accept": True, "evidenceSha256": digest})
             self.respond(202, public_job(result))
         elif method == "POST" and action == "delivery":
             try:
-                value = self.server.service.delivery(job)
+                if host_id is not None:
+                    value = self.server.service.delivery(job, host_id=host_id)
+                else:
+                    value = self.server.service.delivery(job)
             except Exception as error:
                 raise service_error(error) from error
             self.respond(200, public_job(value))
@@ -714,12 +747,13 @@ class StudioHandler(BaseHTTPRequestHandler):
             }[status]}
         return None
 
-    def stream_events(self, job, query):
+    def stream_events(self, job, query, host_id=None):
         after = self.cursor(self.headers.get("Last-Event-ID", query.get("after", "0")))
         if not self.server.streams.acquire(blocking=False):
             raise APIError(503, "event_stream_busy", "Too many progress streams are active.")
+        host_extra = {"hostId": host_id} if host_id else {}
         try:
-            state = self.rpc({"op": "get", "jobId": job})
+            state = self.rpc({"op": "get", "jobId": job, **host_extra})
             self.close_connection = True
             self.headers_for(200, "text/event-stream; charset=utf-8")
             self.wfile.write(b"retry: 2000\n\n")
@@ -734,7 +768,7 @@ class StudioHandler(BaseHTTPRequestHandler):
                     last_delivery_bytes = count
                 terminal = self.terminal_event(state)
                 try:
-                    batch = self.rpc({"op": "events", "jobId": job, "after": after})
+                    batch = self.rpc({"op": "events", "jobId": job, "after": after, **host_extra})
                     for event in batch.get("events", []):
                         ident = event.get("id")
                         if type(ident) is not int or ident <= after:
@@ -762,7 +796,7 @@ class StudioHandler(BaseHTTPRequestHandler):
                     heartbeat = time.monotonic()
                 time.sleep(self.server.poll_interval)
                 try:
-                    state = self.rpc({"op": "get", "jobId": job})
+                    state = self.rpc({"op": "get", "jobId": job, **host_extra})
                 except APIError as error:
                     if error.status not in {502, 503, 504}:
                         self.sse({"type": "error", "message": str(error)})
@@ -804,9 +838,14 @@ class StudioHandler(BaseHTTPRequestHandler):
                 self.wfile.write(block)
                 remaining -= len(block)
 
-    def download(self, job, artifact, attachment=False):
+    def download(self, job, artifact, attachment=False, host_id=None, expected_evidence_sha=None):
         try:
-            path = Path(self.server.service.open_artifact(job, artifact))
+            kwargs = {}
+            if host_id is not None:
+                kwargs["host_id"] = host_id
+            if expected_evidence_sha is not None:
+                kwargs["expected_evidence_sha"] = expected_evidence_sha
+            path = Path(self.server.service.open_artifact(job, artifact, **kwargs))
         except Exception as error:
             raise service_error(error) from error
         with path.open("rb") as file:
@@ -814,6 +853,8 @@ class StudioHandler(BaseHTTPRequestHandler):
             start, end = 0, size - 1
             status = 200
             extra = [("Accept-Ranges", "bytes")]
+            if artifact.startswith("review-"):
+                extra.append(("Cache-Control", "no-store"))
             if attachment:
                 extra.append(("Content-Disposition", "attachment; filename*=UTF-8''" + quote(path.name)))
             if range_value := self.headers.get("Range"):

@@ -9,6 +9,7 @@
  */
 
 import { formatDuration } from '../api/backendAdapter.js';
+import { GENERATED_ASSETS } from '../assets/artwork.js';
 
 export const MEDIA_FORMATS = [
   { id: 'jewel-case', name: 'CD-ROM Jewel Case' },
@@ -17,15 +18,139 @@ export const MEDIA_FORMATS = [
   { id: 'minidisc', name: 'MiniDisc (74 Min MD)' },
 ];
 
-export function renderPhysicalMediaCanvas(canvas, book, formatId) {
-  const ctx = canvas.getContext('2d');
-  const w = canvas.width;
-  const h = canvas.height;
-  const pal = book.coverPalette || ['#7ec4cf', '#b88cc9', '#f7d6e6'];
-  const durationLabel = formatDuration(book.durationSeconds);
-  const langLabel = (book.language || 'it').toUpperCase() === 'IT' ? 'ITALIANO / IT' : 'ENGLISH / EN';
+export const MEDIA_EDITIONS = {
+  'jewel-case': [
+    { id: 'jewel-01-retro-cgi-v2', name: 'Edition I — Retro CGI (1998)', asset: GENERATED_ASSETS.mediaJewel01 },
+    { id: 'jewel-02-city-pop-v2', name: 'Edition II — Tokyo City Pop', asset: GENERATED_ASSETS.mediaJewel02 },
+    { id: 'jewel-03-hifi-studio-v2', name: 'Edition III — Japanese Hi-Fi Studio', asset: GENERATED_ASSETS.mediaJewel03 },
+    { id: 'classic-procedural', name: 'Classic Procedural Studio Render', asset: null },
+  ],
+  'compact-disc': [
+    { id: 'cd-01-translucent-v2', name: 'Edition I — Translucent Y2K Acrylic', asset: GENERATED_ASSETS.mediaCd01 },
+    { id: 'cd-03-retro-cgi-v2', name: 'Edition II — Retro CGI Chrome', asset: GENERATED_ASSETS.mediaCd03 },
+    { id: 'classic-procedural', name: 'Classic Procedural Studio Render', asset: null },
+  ],
+  cassette: [
+    { id: 'cassette-01-hifi-studio-v2', name: 'Edition I — Hi-Fi Studio Type II', asset: GENERATED_ASSETS.mediaCassette01 },
+    { id: 'cassette-02-translucent-v2', name: 'Edition II — Translucent Shell', asset: GENERATED_ASSETS.mediaCassette02 },
+    { id: 'cassette-03-analog-v2', name: 'Edition III — Analog 35mm', asset: GENERATED_ASSETS.mediaCassette03 },
+    { id: 'classic-procedural', name: 'Classic Procedural Studio Render', asset: null },
+  ],
+  minidisc: [
+    { id: 'md-01-translucent-v2', name: 'Edition I — Translucent 74 Min MD', asset: GENERATED_ASSETS.mediaMd01 },
+    { id: 'md-02-hifi-studio-v2', name: 'Edition II — Hi-Fi Studio MD', asset: GENERATED_ASSETS.mediaMd02 },
+    { id: 'classic-procedural', name: 'Classic Procedural Studio Render', asset: null },
+  ],
+};
 
-  // Studio backdrop
+export const MEDIA_FORMAT_LAYOUTS = {
+  'jewel-case': { width: 680, height: 420, orientation: 'square', artBox: { x: 24, y: 20, w: 356, h: 356 } },
+  'compact-disc': { width: 680, height: 420, orientation: 'square', artBox: { x: 24, y: 20, w: 356, h: 356 } },
+  minidisc: { width: 680, height: 420, orientation: 'square', artBox: { x: 24, y: 20, w: 356, h: 356 } },
+  cassette: { width: 680, height: 476, orientation: 'horizontal', artBox: { x: 60, y: 18, w: 560, h: 315 } },
+};
+
+export function getMediaCanvasDimensions(formatId) {
+  return MEDIA_FORMAT_LAYOUTS[formatId] || MEDIA_FORMAT_LAYOUTS['jewel-case'];
+}
+
+export function getMediaEditions(formatId) {
+  return MEDIA_EDITIONS[formatId] || MEDIA_EDITIONS['jewel-case'];
+}
+
+// Lightweight in-memory decoded image cache (populated only when Physical Media is used)
+const decodedArtworkCache = new Map();
+
+export function preloadMediaArtwork(assetUrl) {
+  if (!assetUrl) return Promise.resolve(null);
+  const existing = decodedArtworkCache.get(assetUrl);
+  if (existing) {
+    return existing.ready ? Promise.resolve(existing.img) : existing.promise;
+  }
+  if (typeof Image === 'undefined') {
+    return Promise.resolve(null);
+  }
+  const img = new Image();
+  img.decoding = 'async';
+  const entry = { img, ready: false, promise: null };
+  entry.promise = new Promise((resolve) => {
+    const finish = () => {
+      entry.ready = img.complete && img.naturalWidth > 0;
+      resolve(entry.ready ? img : null);
+    };
+    img.addEventListener(
+      'load',
+      () => {
+        if (typeof img.decode === 'function') {
+          img.decode().then(finish, finish);
+        } else {
+          finish();
+        }
+      },
+      { once: true }
+    );
+    img.addEventListener(
+      'error',
+      () => {
+        entry.ready = false;
+        resolve(null);
+      },
+      { once: true }
+    );
+    img.src = assetUrl;
+    if (img.complete && img.naturalWidth > 0) {
+      if (typeof img.decode === 'function') {
+        img.decode().then(finish, finish);
+      } else {
+        finish();
+      }
+    }
+  });
+  decodedArtworkCache.set(assetUrl, entry);
+  return entry.promise;
+}
+
+export function preloadFormatEditions(formatId) {
+  const editions = getMediaEditions(formatId);
+  return Promise.all(editions.filter((e) => e.asset).map((e) => preloadMediaArtwork(e.asset)));
+}
+
+export function getDecodedMediaImage(assetUrl) {
+  if (!assetUrl) return null;
+  const entry = decodedArtworkCache.get(assetUrl);
+  return entry && entry.ready ? entry.img : null;
+}
+
+function wrapCanvasText(ctx, text, maxWidth, maxLines) {
+  const words = String(text || 'Untitled').trim().split(/\s+/);
+  const lines = [];
+  let cur = '';
+  for (const word of words) {
+    const test = cur ? `${cur} ${word}` : word;
+    if (ctx.measureText(test).width > maxWidth && cur) {
+      lines.push(cur);
+      cur = word;
+      if (lines.length === maxLines) break;
+    } else {
+      cur = test;
+    }
+  }
+  if (cur && lines.length < maxLines) lines.push(cur);
+  // Ellipsize final line if text overflowed maxLines or single long token exceeds maxWidth
+  const overflowed = words.join(' ').length > lines.join(' ').length;
+  if (lines.length > 0) {
+    let last = lines[lines.length - 1];
+    if (overflowed || ctx.measureText(last).width > maxWidth) {
+      while (last.length > 1 && ctx.measureText(`${last}…`).width > maxWidth) {
+        last = last.slice(0, -1);
+      }
+      lines[lines.length - 1] = `${last.trimEnd()}…`;
+    }
+  }
+  return lines;
+}
+
+function drawStudioBackdrop(ctx, w, h) {
   const bg = ctx.createLinearGradient(0, 0, w, h);
   bg.addColorStop(0, '#201b30');
   bg.addColorStop(0.5, '#3b3157');
@@ -33,7 +158,6 @@ export function renderPhysicalMediaCanvas(canvas, book, formatId) {
   ctx.fillStyle = bg;
   ctx.fillRect(0, 0, w, h);
 
-  // Subtle architectural studio grid
   ctx.strokeStyle = 'rgba(154, 215, 217, 0.12)';
   ctx.lineWidth = 1;
   for (let x = 0; x < w; x += 28) {
@@ -49,14 +173,186 @@ export function renderPhysicalMediaCanvas(canvas, book, formatId) {
     ctx.stroke();
   }
 
-  // Soft studio spotlight
   const spot = ctx.createRadialGradient(w * 0.5, h * 0.45, 20, w * 0.5, h * 0.45, w * 0.48);
   spot.addColorStop(0, 'rgba(255, 232, 246, 0.14)');
   spot.addColorStop(1, 'rgba(0, 0, 0, 0)');
   ctx.fillStyle = spot;
   ctx.fillRect(0, 0, w, h);
+}
 
-  if (formatId === 'cassette') {
+function drawFooterStamp(ctx, w, h, durationLabel) {
+  ctx.fillStyle = 'rgba(255,255,255,0.72)';
+  ctx.font = '10px Courier New, monospace';
+  ctx.textAlign = 'left';
+  ctx.fillText(
+    `AUDIOBOOK STUDIO 98 • LUCA ALBERTI EDITION • VERIFIED ${durationLabel}`,
+    20,
+    h - 14
+  );
+  ctx.textAlign = 'right';
+  ctx.fillText('IMC-98-LA', w - 20, h - 14);
+  ctx.textAlign = 'left';
+}
+
+function drawApprovedEditionFrame(ctx, layout, img, book, formatId, edition, durationLabel, langLabel) {
+  const { width: w, height: h, orientation, artBox } = layout;
+  const fmtName = (MEDIA_FORMATS.find((f) => f.id === formatId) || MEDIA_FORMATS[0]).name.toUpperCase();
+
+  // Elevation shadow & crisp frame around the uncropped natural-aspect-ratio artwork
+  ctx.fillStyle = 'rgba(8, 6, 18, 0.58)';
+  ctx.fillRect(artBox.x + 8, artBox.y + 8, artBox.w, artBox.h);
+
+  // Contain-fit inside exact matching aspect box so ZERO pixels are stretched or cropped
+  ctx.fillStyle = '#120f1e';
+  ctx.fillRect(artBox.x, artBox.y, artBox.w, artBox.h);
+  const scale = Math.min(artBox.w / img.naturalWidth, artBox.h / img.naturalHeight);
+  const dw = img.naturalWidth * scale;
+  const dh = img.naturalHeight * scale;
+  const dx = artBox.x + (artBox.w - dw) / 2;
+  const dy = artBox.y + (artBox.h - dh) / 2;
+  ctx.drawImage(img, dx, dy, dw, dh);
+
+  ctx.strokeStyle = 'rgba(255,255,255,0.78)';
+  ctx.lineWidth = 1.5;
+  ctx.strokeRect(artBox.x, artBox.y, artBox.w, artBox.h);
+
+  if (orientation === 'horizontal') {
+    // Horizontal Collector Metadata Strip cleanly positioned below the 16:9 cassette
+    const px = artBox.x;
+    const py = artBox.y + artBox.h + 14;
+    const pw = artBox.w;
+    const ph = 98;
+
+    ctx.fillStyle = 'rgba(20, 17, 34, 0.9)';
+    ctx.fillRect(px, py, pw, ph);
+    ctx.strokeStyle = 'rgba(154, 215, 217, 0.55)';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(px, py, pw, ph);
+
+    // Left column: Title & Author
+    const leftMaxW = 316;
+    ctx.fillStyle = '#9ad7d9';
+    ctx.font = 'bold 9.5px Courier New, monospace';
+    ctx.fillText(`COLLECTOR EDITION • ${fmtName}`, px + 14, py + 19);
+
+    ctx.fillStyle = '#ffffff';
+    ctx.font = 'bold 16px Georgia, serif';
+    const titleLines = wrapCanvasText(ctx, book.title || 'Untitled', leftMaxW, 2);
+    titleLines.forEach((line, idx) => {
+      ctx.fillText(line, px + 14, py + 41 + idx * 19);
+    });
+
+    ctx.fillStyle = '#d5c9eb';
+    ctx.font = '12px Tahoma, sans-serif';
+    const authorLine = wrapCanvasText(ctx, book.author || 'Unknown Author', leftMaxW, 1)[0] || '';
+    ctx.fillText(authorLine, px + 14, py + 85);
+
+    // Vertical divider
+    const divX = px + 344;
+    ctx.strokeStyle = 'rgba(255,255,255,0.18)';
+    ctx.beginPath();
+    ctx.moveTo(divX, py + 10);
+    ctx.lineTo(divX, py + ph - 10);
+    ctx.stroke();
+
+    // Right column: Specs + Barcode
+    const rx = divX + 14;
+    const rw = pw - (rx - px) - 14;
+    ctx.fillStyle = 'rgba(255,255,255,0.78)';
+    ctx.font = '10px Courier New, monospace';
+    ctx.fillText(`LANG : ${langLabel}`, rx, py + 21);
+    ctx.fillText(`TIME : ${durationLabel}`, rx, py + 36);
+    const styleShort = edition.name.replace(/^Edition [IVX]+ — /, '');
+    ctx.fillText(`STYLE: ${wrapCanvasText(ctx, styleShort, rw - 42, 1)[0]}`, rx, py + 51);
+
+    const bx = rx;
+    const by = py + 60;
+    ctx.fillStyle = '#f4f2fa';
+    ctx.fillRect(bx, by, rw, 28);
+    ctx.fillStyle = '#1b1a26';
+    const bars = Math.min(30, Math.floor((rw - 16) / 5.2));
+    for (let i = 0; i < bars; i++) {
+      const bw = i % 4 === 0 ? 2.6 : i % 2 === 0 ? 1.4 : 1;
+      ctx.fillRect(bx + 8 + i * 5.2, by + 4, bw, 13);
+    }
+    ctx.font = '8px Courier New, monospace';
+    ctx.fillText(`IMC-98-LA • ${edition.id.toUpperCase().slice(0, 20)}`, bx + 8, by + 25);
+  } else {
+    // Square medium (Jewel Case / Compact Disc / MiniDisc): Metadata plaque on right
+    const px = artBox.x + artBox.w + 18;
+    const pw = w - px - 24;
+    const py = artBox.y;
+    const ph = artBox.h;
+
+    ctx.fillStyle = 'rgba(20, 17, 34, 0.88)';
+    ctx.fillRect(px, py, pw, ph);
+    ctx.strokeStyle = 'rgba(154, 215, 217, 0.55)';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(px, py, pw, ph);
+
+    ctx.fillStyle = '#9ad7d9';
+    ctx.font = 'bold 9.5px Courier New, monospace';
+    ctx.fillText('COLLECTOR EDITION ARCHIVE', px + 14, py + 24);
+    ctx.fillStyle = 'rgba(247, 200, 224, 0.92)';
+    ctx.fillText(fmtName, px + 14, py + 39);
+
+    ctx.strokeStyle = 'rgba(255,255,255,0.18)';
+    ctx.beginPath();
+    ctx.moveTo(px + 14, py + 49);
+    ctx.lineTo(px + pw - 14, py + 49);
+    ctx.stroke();
+
+    ctx.fillStyle = '#ffffff';
+    ctx.font = 'bold 17px Georgia, serif';
+    const lines = wrapCanvasText(ctx, book.title || 'Untitled', pw - 28, 3);
+    lines.forEach((line, i) => {
+      ctx.fillText(line, px + 14, py + 78 + i * 22);
+    });
+
+    ctx.fillStyle = '#d5c9eb';
+    ctx.font = '12.5px Tahoma, sans-serif';
+    const authorLine = wrapCanvasText(ctx, book.author || 'Unknown Author', pw - 28, 1)[0] || '';
+    ctx.fillText(authorLine, px + 14, py + 154);
+
+    ctx.fillStyle = 'rgba(255,255,255,0.74)';
+    ctx.font = '10.5px Courier New, monospace';
+    ctx.fillText(`LANGUAGE : ${langLabel}`, px + 14, py + 196);
+    ctx.fillText(`DURATION : ${durationLabel}`, px + 14, py + 214);
+    const styleShort = edition.name.replace(/^Edition [IVX]+ — /, '');
+    ctx.fillText(`STYLE    : ${wrapCanvasText(ctx, styleShort, pw - 96, 1)[0]}`, px + 14, py + 232);
+    ctx.fillText('MASTERING: 24 kHz M4B VERIFIED', px + 14, py + 250);
+
+    const bx = px + 14;
+    const by = py + ph - 58;
+    ctx.fillStyle = '#f4f2fa';
+    ctx.fillRect(bx, by, pw - 28, 36);
+    ctx.fillStyle = '#1b1a26';
+    const bars = Math.min(34, Math.floor((pw - 44) / 5.2));
+    for (let i = 0; i < bars; i++) {
+      const bw = i % 4 === 0 ? 3 : i % 2 === 0 ? 1.5 : 1;
+      ctx.fillRect(bx + 8 + i * 5.2, by + 5, bw, 20);
+    }
+    ctx.font = '8.5px Courier New, monospace';
+    ctx.fillText(`IMC-98-LA • ${edition.id.toUpperCase().slice(0, 22)}`, bx + 8, by + 33);
+  }
+}
+
+function paintCanvasAtomic(canvas, layout, book, formatId, edition, decodedImg) {
+  if (canvas.width !== layout.width || canvas.height !== layout.height) {
+    canvas.width = layout.width;
+    canvas.height = layout.height;
+  }
+  const ctx = canvas.getContext('2d');
+  const { width: w, height: h } = layout;
+  const pal = book.coverPalette || ['#7ec4cf', '#b88cc9', '#f7d6e6'];
+  const durationLabel = formatDuration(book.durationSeconds);
+  const langLabel = (book.language || 'it').toUpperCase() === 'IT' ? 'ITALIANO / IT' : 'ENGLISH / EN';
+
+  drawStudioBackdrop(ctx, w, h);
+
+  if (decodedImg && edition && edition.asset) {
+    drawApprovedEditionFrame(ctx, layout, decodedImg, book, formatId, edition, durationLabel, langLabel);
+  } else if (formatId === 'cassette') {
     drawCassette(ctx, w, h, book, pal, durationLabel, langLabel);
   } else if (formatId === 'compact-disc') {
     drawCompactDisc(ctx, w, h, book, pal, durationLabel, langLabel);
@@ -66,17 +362,46 @@ export function renderPhysicalMediaCanvas(canvas, book, formatId) {
     drawJewelCase(ctx, w, h, book, pal, durationLabel, langLabel);
   }
 
-  // Archival Luca Alberti Edition footer stamp
-  ctx.fillStyle = 'rgba(255,255,255,0.72)';
-  ctx.font = '10px Courier New, monospace';
-  ctx.fillText(
-    `AUDIOBOOK STUDIO 98 • LUCA ALBERTI EDITION • VERIFIED ${durationLabel}`,
-    20,
-    h - 14
-  );
-  ctx.textAlign = 'right';
-  ctx.fillText('IMC-98-LA', w - 20, h - 14);
-  ctx.textAlign = 'left';
+  drawFooterStamp(ctx, w, h, durationLabel);
+  canvas.dataset.renderedFormat = formatId;
+  canvas.dataset.renderedEdition = edition ? edition.id : 'classic-procedural';
+  canvas.dataset.renderCount = String((Number(canvas.dataset.renderCount) || 0) + 1);
+}
+
+/**
+ * Atomic, flicker-free Physical Media renderer with race-condition protection.
+ * Preserves the currently displayed artwork until the next image is fully decoded.
+ */
+export function renderPhysicalMediaCanvas(canvas, book, formatId, editionId) {
+  const layout = getMediaCanvasDimensions(formatId);
+  const editions = getMediaEditions(formatId);
+  const chosenEdition = editions.find((e) => e.id === editionId) || editions[0];
+
+  const token = (canvas.__mediaRenderToken || 0) + 1;
+  canvas.__mediaRenderToken = token;
+
+  // Background-preload sibling editions for this format for instant subsequent switches
+  preloadFormatEditions(formatId);
+
+  if (!chosenEdition || !chosenEdition.asset) {
+    paintCanvasAtomic(canvas, layout, book, formatId, chosenEdition, null);
+    return Promise.resolve(true);
+  }
+
+  const cachedImg = getDecodedMediaImage(chosenEdition.asset);
+  if (cachedImg) {
+    paintCanvasAtomic(canvas, layout, book, formatId, chosenEdition, cachedImg);
+    return Promise.resolve(true);
+  }
+
+  // Keep existing canvas pixels intact while decoding the next artwork off-screen (zero flicker)
+  return preloadMediaArtwork(chosenEdition.asset).then((decodedImg) => {
+    if (token !== canvas.__mediaRenderToken) {
+      return false; // Superseded by a newer selection
+    }
+    paintCanvasAtomic(canvas, layout, book, formatId, chosenEdition, decodedImg);
+    return true;
+  });
 }
 
 function drawJewelCase(ctx, w, h, book, pal, durationLabel, langLabel) {

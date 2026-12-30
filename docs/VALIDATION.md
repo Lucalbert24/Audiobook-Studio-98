@@ -1,4 +1,6 @@
-# RC5 validation
+# RC5 validation (Historical Snapshot)
+
+> **Historical document:** This validation report records **`1.0.0-rc5`** results and is **not** current release acceptance for `1.0.0-beta.1` or Beta 2. See [PROJECT_STATE.md](PROJECT_STATE.md) for current validation status.
 
 Tested on macOS 26.6.2 with Apple Silicon and 16 GB unified memory. The work starts from RC4 commit `c0e209c`. Model revisions, Python model locks, narration profiles, resource gates, sample code, ASR and synthesis harness sources match RC4.
 

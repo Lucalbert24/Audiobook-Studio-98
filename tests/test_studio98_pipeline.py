@@ -3,6 +3,7 @@ import io
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 
 import numpy as np
 
@@ -31,6 +32,10 @@ class PipelineTest(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         self.store = Store(self.root / "jobs")
+        ready = {"ready": True, "state": "ready", "conversionEnabled": True, "selectedQuantization": "6bit", "lowMemoryProfile": False, "dependenciesReady": True, "selectedWeightsReady": True, "missingComponents": []}
+        p = mock.patch("studio98.provisioning.assess_host_readiness", return_value=ready)
+        p.start()
+        self.addCleanup(p.stop)
 
     def request(self, operation, body=None, **options):
         return dispatch(self.store, {"op": operation, **options}, body, activate=lambda _: None)

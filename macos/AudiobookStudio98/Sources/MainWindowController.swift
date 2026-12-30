@@ -69,7 +69,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, WKUIDele
         )
         self.bridge = nativeBridge
 
-        let appVersionJSON = (try? String(data: JSONEncoder().encode(StudioConfig.releaseVersion), encoding: .utf8)) ?? "\"1.0.0-beta.1\""
+        let appVersionJSON = (try? String(data: JSONEncoder().encode(StudioConfig.releaseVersion), encoding: .utf8)) ?? "\"1.0.0-beta.3\""
         let appBuildJSON = (try? String(data: JSONEncoder().encode(StudioConfig.buildIdentifier), encoding: .utf8)) ?? "\"98.19.dev\""
 
         let userContent = WKUserContentController()
@@ -222,6 +222,35 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, WKUIDele
 
     func windowWillClose(_ notification: Notification) {
         isClosedByUser = true
+    }
+
+    func windowDidResize(_ notification: Notification) {
+        notifyViewportChanged()
+    }
+
+    func windowDidEndLiveResize(_ notification: Notification) {
+        notifyViewportChanged()
+    }
+
+    func windowDidEnterFullScreen(_ notification: Notification) {
+        notifyViewportChanged()
+    }
+
+    func windowDidExitFullScreen(_ notification: Notification) {
+        notifyViewportChanged()
+    }
+
+    func windowDidChangeScreen(_ notification: Notification) {
+        notifyViewportChanged()
+    }
+
+    func windowDidChangeBackingProperties(_ notification: Notification) {
+        notifyViewportChanged()
+    }
+
+    private func notifyViewportChanged() {
+        guard hasFinishedInitialLoad else { return }
+        evaluateJavaScriptSafely("window.__studio98NotifyViewportChange && window.__studio98NotifyViewportChange();")
     }
 
     // MARK: - WKNavigationDelegate

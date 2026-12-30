@@ -1,0 +1,630 @@
+#!/bin/bash
+# Private target-owned activation transaction helper for Studio 98.
+# Uses only standard macOS/POSIX system tools so recovery remains runnable even if candidate Python is broken.
+set -euo pipefail
+umask 077
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+
+DATA="${STUDIO98_HOME:-$HOME/Library/Application Support/Studio98 Public}"
+ACT_DIR="$DATA/activation"
+OPS_DIR="$ACT_DIR/ops"
+BACKUPS_DIR="$ACT_DIR/backups"
+HELPER_DIR="$ACT_DIR/helper"
+ACTIVE_FILE="$ACT_DIR/active.json"
+ADMISSION_LOCK="$ACT_DIR/admission.lock"
+
+mkdir -p "$OPS_DIR" "$BACKUPS_DIR" "$HELPER_DIR"
+chmod 700 "$ACT_DIR" "$OPS_DIR" "$BACKUPS_DIR" "$HELPER_DIR" 2>/dev/null || true
+
+sha256_file() {
+  shasum -a 256 "$1" | awk '{print $1}'
+}
+
+sha256_stdin() {
+  shasum -a 256 | awk '{print $1}'
+}
+
+file_mode() {
+  if [[ "$(uname -s)" == "Darwin" ]]; then
+    stat -f '%Lp' "$1"
+  else
+    stat -c '%a' "$1"
+  fi
+}
+
+json_escape() {
+  printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'
+}
+
+json_get_str() {
+  local file="$1" key="$2"
+  [[ -f "$file" ]] || return 1
+  awk -v k="\"$key\"" '
+    index($0, k) {
+      s = substr($0, index($0, k) + length(k))
+      sub(/^[[:space:]]*:[[:space:]]*/, "", s)
+      if (substr(s, 1, 4) == "null") { print ""; exit 0 }
+      if (substr(s, 1, 1) == "\"") {
+        s = substr(s, 2)
+        sub(/".*$/, "", s)
+        print s
+        exit 0
+      }
+      sub(/[,}[:space:]].*$/, "", s)
+      print s
+      exit 0
+    }
+  ' "$file"
+}
+
+atomic_write() {
+  local dest="$1"
+  local dir
+  dir="$(dirname "$dest")"
+  local tmp="${dest}.tmp.$$.${RANDOM}"
+  cat > "$tmp"
+  if command -v sync >/dev/null 2>&1; then
+    sync "$tmp" 2>/dev/null || sync
+  fi
+  mv -f "$tmp" "$dest"
+  if command -v sync >/dev/null 2>&1; then
+    sync "$dir" 2>/dev/null || sync
+  fi
+}
+
+with_admission_lock() {
+  touch "$ADMISSION_LOCK"
+  if [[ -x /usr/bin/lockf ]]; then
+    /usr/bin/lockf -kt 15 "$ADMISSION_LOCK" "$@"
+  else
+    "$@"
+  fi
+}
+
+clear_own_active_marker() {
+  local op_id="$1"
+  with_admission_lock /bin/bash -c '
+    active="$1"
+    expected="$2"
+    if [[ -f "$active" ]]; then
+      owner="$(awk -v k="\"operationId\"" '\''
+        index($0, k) {
+          s = substr($0, index($0, k) + length(k))
+          sub(/^[[:space:]]*:[[:space:]]*"/, "", s)
+          sub(/".*$/, "", s)
+          print s
+          exit 0
+        }
+      '\'' "$active")"
+      if [[ "$owner" == "$expected" ]]; then
+        rm -f "$active"
+      fi
+    fi
+  ' _ "$ACTIVE_FILE" "$op_id"
+}
+
+require_active_owner() {
+  local op_id="$1"
+  if [[ ! -f "$ACTIVE_FILE" ]]; then
+    echo "Operation $op_id does not hold active ownership (no active marker)." >&2
+    exit 1
+  fi
+  local owner
+  owner="$(json_get_str "$ACTIVE_FILE" "operationId" || true)"
+  if [[ "$owner" != "$op_id" ]]; then
+    echo "Operation $op_id does not hold active ownership (active owner is ${owner:-unknown})." >&2
+    exit 1
+  fi
+}
+
+inventory_tree() {
+  local root="$1" label="$2"
+  if [[ ! -e "$root" && ! -L "$root" ]]; then
+    printf '%s:missing\n' "$label"
+    return 0
+  fi
+  if [[ -L "$root" ]]; then
+    printf '%s:symlink:%s\n' "$label" "$(readlink "$root")"
+    return 0
+  fi
+  if [[ -f "$root" ]]; then
+    printf '%s:file:%s:%s\n' "$label" "$(file_mode "$root")" "$(sha256_file "$root")"
+    return 0
+  fi
+  printf '%s:dir:%s\n' "$label" "$(file_mode "$root")"
+  (
+    cd "$root"
+    find . \
+      \( -name '__pycache__' -o -name '.cache' -o -name '*.pyc' -o -name '*.log' \) -prune \
+      -o -print | LC_ALL=C sort | while IFS= read -r rel; do
+        [[ "$rel" == "." ]] && continue
+        if [[ -L "$rel" ]]; then
+          printf '%s/%s:symlink:%s\n' "$label" "$rel" "$(readlink "$rel")"
+        elif [[ -f "$rel" ]]; then
+          printf '%s/%s:file:%s:%s\n' "$label" "$rel" "$(file_mode "$rel")" "$(sha256_file "$rel")"
+        elif [[ -d "$rel" ]]; then
+          printf '%s/%s:dir:%s\n' "$label" "$rel" "$(file_mode "$rel")"
+        fi
+      done
+  )
+}
+
+compute_runtime_sha() {
+  local home="${1:-$DATA}"
+  {
+    inventory_tree "$home/runtime/native" "runtime/native"
+    inventory_tree "$home/runtime/tts" "runtime/tts"
+    inventory_tree "$home/runtime/whisper" "runtime/whisper"
+    inventory_tree "$home/runtime/peer" "runtime/peer"
+  } | sha256_stdin
+}
+
+compute_markers_sha() {
+  local home="${1:-$DATA}"
+  {
+    inventory_tree "$home/runtime/dependencies.ready" "runtime/dependencies.ready"
+    inventory_tree "$home/runtime/models.ready" "runtime/models.ready"
+    inventory_tree "$home/runtime/models-lowmem.ready" "runtime/models-lowmem.ready"
+    inventory_tree "$home/runtime/local.ready" "runtime/local.ready"
+    inventory_tree "$home/qualification.json" "qualification.json"
+    inventory_tree "$home/samples.json" "samples.json"
+    inventory_tree "$home/sample-it.wav" "sample-it.wav"
+    inventory_tree "$home/sample-en.wav" "sample-en.wav"
+    local tier=""
+    if [[ -f "$home/hosts.json" ]]; then
+      tier="$(json_get_str "$home/hosts.json" "localQuantization" || true)"
+    fi
+    printf 'hosts.json:localQuantization:%s\n' "${tier:-missing}"
+  } | sha256_stdin
+}
+
+compute_backend_sha() {
+  local bpath="${1:-}"
+  if [[ -z "$bpath" ]]; then
+    printf 'none\n' | sha256_stdin
+    return 0
+  fi
+  inventory_tree "$bpath" "backend" | sha256_stdin
+}
+
+snapshot_markers() {
+  local backup_dir="$1/markers"
+  mkdir -p "$backup_dir/runtime"
+  local rel
+  for rel in \
+    runtime/dependencies.ready \
+    runtime/models.ready \
+    runtime/models-lowmem.ready \
+    runtime/local.ready \
+    qualification.json \
+    samples.json \
+    sample-it.wav \
+    sample-en.wav; do
+    if [[ -f "$DATA/$rel" ]]; then
+      cp -p "$DATA/$rel" "$backup_dir/$rel"
+      printf 'present\n' > "$backup_dir/${rel}.state"
+    else
+      printf 'absent\n' > "$backup_dir/${rel}.state"
+    fi
+  done
+}
+
+restore_markers() {
+  local backup_dir="$1/markers"
+  [[ -d "$backup_dir" ]] || return 1
+  local rel state
+  for rel in \
+    runtime/dependencies.ready \
+    runtime/models.ready \
+    runtime/models-lowmem.ready \
+    runtime/local.ready \
+    qualification.json \
+    samples.json \
+    sample-it.wav \
+    sample-en.wav; do
+    [[ -f "$backup_dir/${rel}.state" ]] || return 1
+    state="$(cat "$backup_dir/${rel}.state")"
+    if [[ "$state" == "present" ]]; then
+      [[ -f "$backup_dir/$rel" ]] || return 1
+      mkdir -p "$(dirname "$DATA/$rel")"
+      cp -p "$backup_dir/$rel" "$DATA/$rel.restore.$$"
+      mv -f "$DATA/$rel.restore.$$" "$DATA/$rel"
+    else
+      rm -f "$DATA/$rel"
+    fi
+  done
+}
+
+write_journal() {
+  local op_id="$1" phase="$2" candidate="$3" archive_sha="$4" tier="$5"
+  local prior_exists="$6" prior_path="$7" prior_sha="$8" prior_tier="$9"
+  local prior_rt="${10}" prior_mk="${11}" prior_bk="${12}" touched="${13}"
+  local final_rt="${14:-}" final_mk="${15:-}"
+  local now
+  now="$(date +%s)"
+  local op_file="$OPS_DIR/${op_id}.json"
+  {
+    printf '{\n'
+    printf '  "operationId": "%s",\n' "$(json_escape "$op_id")"
+    printf '  "phase": "%s",\n' "$(json_escape "$phase")"
+    printf '  "updatedAt": %s,\n' "$now"
+    printf '  "candidatePath": "%s",\n' "$(json_escape "$candidate")"
+    printf '  "archiveSha256": "%s",\n' "$(json_escape "$archive_sha")"
+    printf '  "tier": "%s",\n' "$(json_escape "$tier")"
+    printf '  "priorExists": %s,\n' "$prior_exists"
+    printf '  "priorBackendPath": "%s",\n' "$(json_escape "$prior_path")"
+    printf '  "priorArchiveSha256": "%s",\n' "$(json_escape "$prior_sha")"
+    printf '  "priorTier": "%s",\n' "$(json_escape "$prior_tier")"
+    printf '  "priorRuntimeSha256": "%s",\n' "$(json_escape "$prior_rt")"
+    printf '  "priorMarkersSha256": "%s",\n' "$(json_escape "$prior_mk")"
+    printf '  "priorBackendSha256": "%s",\n' "$(json_escape "$prior_bk")"
+    printf '  "componentsTouched": "%s",\n' "$(json_escape "$touched")"
+    printf '  "runtimeSha256": "%s",\n' "$(json_escape "$final_rt")"
+    printf '  "markersSha256": "%s"\n' "$(json_escape "$final_mk")"
+    printf '}\n'
+  } | atomic_write "$op_file"
+}
+
+validate_op_id() {
+  [[ "${1:-}" =~ ^[0-9a-f]{32}$ ]] || { echo "Invalid operationId." >&2; exit 2; }
+}
+
+cmd="${1:-}"
+case "$cmd" in
+  inventory-runtime)
+    compute_runtime_sha "${2:-$DATA}"
+    ;;
+  inventory-markers)
+    compute_markers_sha "${2:-$DATA}"
+    ;;
+  begin-trial)
+    op_id="${2:-}"
+    candidate="${3:-}"
+    archive_sha="${4:-}"
+    tier="${5:-6bit}"
+    prior_path="${6:-}"
+    validate_op_id "$op_id"
+    # Install stable copy of this helper outside any swapped candidate directory.
+    if [[ "$0" != "$HELPER_DIR/activation" && -f "$0" ]]; then
+      cp -p "$0" "$HELPER_DIR/activation.tmp.$$"
+      chmod 700 "$HELPER_DIR/activation.tmp.$$"
+      mv -f "$HELPER_DIR/activation.tmp.$$" "$HELPER_DIR/activation"
+    fi
+    if [[ -f "$ACTIVE_FILE" ]]; then
+      active_id="$(json_get_str "$ACTIVE_FILE" "operationId" || true)"
+      if [[ -n "$active_id" && "$active_id" != "$op_id" ]]; then
+        active_phase="$(json_get_str "$ACTIVE_FILE" "phase" || echo "active")"
+        printf '{"tx":"busy","operationId":"%s","phase":"%s"}\n' "$active_id" "$active_phase"
+        exit 16
+      fi
+    fi
+    op_file="$OPS_DIR/${op_id}.json"
+    if [[ -f "$op_file" ]]; then
+      # Idempotent begin: prior inventory and baseline snapshot are IMMUTABLE once created.
+      existing_phase="$(json_get_str "$op_file" "phase" || true)"
+      if [[ "$existing_phase" != "trial" ]]; then
+        echo "Operation $op_id already exists in phase ${existing_phase:-unknown}; cannot re-begin." >&2
+        exit 1
+      fi
+      prior_rt="$(json_get_str "$op_file" "priorRuntimeSha256")"
+      prior_mk="$(json_get_str "$op_file" "priorMarkersSha256")"
+      printf '{"tx":"trial_started","operationId":"%s","priorRuntimeSha256":"%s","priorMarkersSha256":"%s"}\n' \
+        "$op_id" "$prior_rt" "$prior_mk"
+      exit 0
+    fi
+    prior_exists="false"
+    prior_sha=""
+    if [[ -n "$prior_path" && -d "$prior_path" ]]; then
+      prior_exists="true"
+      if [[ -f "$prior_path/.release-sha256" ]]; then
+        prior_sha="$(tr -d '[:space:]' < "$prior_path/.release-sha256")"
+      fi
+    elif [[ -d "$DATA/runtime/tts" || -d "$DATA/runtime/native" ]]; then
+      prior_exists="true"
+    fi
+    prior_tier="6bit"
+    if [[ -f "$DATA/hosts.json" ]]; then
+      t_read="$(json_get_str "$DATA/hosts.json" "localQuantization" || true)"
+      [[ -n "$t_read" ]] && prior_tier="$t_read"
+    fi
+    prior_rt="$(compute_runtime_sha "$DATA")"
+    prior_mk="$(compute_markers_sha "$DATA")"
+    prior_bk="$(compute_backend_sha "$prior_path")"
+    op_backup="$BACKUPS_DIR/$op_id"
+    mkdir -p "$op_backup"
+    snapshot_markers "$op_backup"
+    write_journal "$op_id" "trial" "$candidate" "$archive_sha" "$tier" \
+      "$prior_exists" "$prior_path" "$prior_sha" "$prior_tier" "$prior_rt" "$prior_mk" "$prior_bk" ""
+    with_admission_lock /bin/bash -c "
+      printf '{\"operationId\":\"%s\",\"phase\":\"trial\",\"candidatePath\":\"%s\",\"tier\":\"%s\",\"updatedAt\":%s}\n' \
+        \"\$1\" \"\$2\" \"\$3\" \"\$(date +%s)\" > \"\$4.tmp.\$\$\"
+      mv -f \"\$4.tmp.\$\$\" \"\$4\"
+    " _ "$op_id" "$candidate" "$tier" "$ACTIVE_FILE"
+    printf '{"tx":"trial_started","operationId":"%s","priorRuntimeSha256":"%s","priorMarkersSha256":"%s"}\n' \
+      "$op_id" "$prior_rt" "$prior_mk"
+    ;;
+  backup-component)
+    op_id="${2:-}"
+    comp="${3:-}"
+    src_path="${4:-}"
+    validate_op_id "$op_id"
+    case "$comp" in
+      backend|native|tts|whisper|peer) ;;
+      *) echo "Invalid component: $comp" >&2; exit 2 ;;
+    esac
+    require_active_owner "$op_id"
+    op_file="$OPS_DIR/${op_id}.json"
+    [[ -f "$op_file" ]] || { echo "Missing journal for $op_id" >&2; exit 1; }
+    cur_phase="$(json_get_str "$op_file" "phase")"
+    if [[ "$cur_phase" != "trial" ]]; then
+      echo "Cannot backup component in phase $cur_phase for operation $op_id." >&2
+      exit 1
+    fi
+    op_backup="$BACKUPS_DIR/$op_id"
+    mkdir -p "$op_backup"
+    if [[ -z "$src_path" ]]; then
+      src_path="$DATA/runtime/$comp"
+    fi
+    dest="$op_backup/$comp"
+    touched="$(json_get_str "$op_file" "componentsTouched" || true)"
+    case ",$touched," in
+      *",$comp,"*) ;;
+      *) touched="${touched:+$touched,}$comp" ;;
+    esac
+    write_journal "$op_id" \
+      "$cur_phase" \
+      "$(json_get_str "$op_file" "candidatePath")" \
+      "$(json_get_str "$op_file" "archiveSha256")" \
+      "$(json_get_str "$op_file" "tier")" \
+      "$(json_get_str "$op_file" "priorExists")" \
+      "$(json_get_str "$op_file" "priorBackendPath")" \
+      "$(json_get_str "$op_file" "priorArchiveSha256")" \
+      "$(json_get_str "$op_file" "priorTier")" \
+      "$(json_get_str "$op_file" "priorRuntimeSha256")" \
+      "$(json_get_str "$op_file" "priorMarkersSha256")" \
+      "$(json_get_str "$op_file" "priorBackendSha256")" \
+      "$touched"
+    if [[ ! -e "$dest" && ! -f "$op_backup/${comp}.state" ]]; then
+      if [[ -d "$src_path" ]]; then
+        printf 'present\n' > "$op_backup/${comp}.state"
+        mv "$src_path" "$dest"
+      else
+        printf 'absent\n' > "$op_backup/${comp}.state"
+      fi
+    fi
+    ;;
+  mark-trial-ready)
+    op_id="${2:-}"
+    validate_op_id "$op_id"
+    require_active_owner "$op_id"
+    op_file="$OPS_DIR/${op_id}.json"
+    [[ -f "$op_file" ]] || { echo "Missing journal for $op_id" >&2; exit 1; }
+    cur_phase="$(json_get_str "$op_file" "phase")"
+    if [[ "$cur_phase" != "trial" && "$cur_phase" != "trial_ready" ]]; then
+      echo "Cannot mark operation $op_id trial_ready from phase $cur_phase." >&2
+      exit 1
+    fi
+    candidate="$(json_get_str "$op_file" "candidatePath")"
+    archive_sha="$(json_get_str "$op_file" "archiveSha256")"
+    tier="$(json_get_str "$op_file" "tier")"
+    write_journal "$op_id" "trial_ready" "$candidate" "$archive_sha" "$tier" \
+      "$(json_get_str "$op_file" "priorExists")" \
+      "$(json_get_str "$op_file" "priorBackendPath")" \
+      "$(json_get_str "$op_file" "priorArchiveSha256")" \
+      "$(json_get_str "$op_file" "priorTier")" \
+      "$(json_get_str "$op_file" "priorRuntimeSha256")" \
+      "$(json_get_str "$op_file" "priorMarkersSha256")" \
+      "$(json_get_str "$op_file" "priorBackendSha256")" \
+      "$(json_get_str "$op_file" "componentsTouched")"
+    with_admission_lock /bin/bash -c "
+      printf '{\"operationId\":\"%s\",\"phase\":\"trial_ready\",\"candidatePath\":\"%s\",\"tier\":\"%s\",\"updatedAt\":%s}\n' \
+        \"\$1\" \"\$2\" \"\$3\" \"\$(date +%s)\" > \"\$4.tmp.\$\$\"
+      mv -f \"\$4.tmp.\$\$\" \"\$4\"
+    " _ "$op_id" "$candidate" "$tier" "$ACTIVE_FILE"
+    printf '{"tx":"trial_ready","operationId":"%s","path":"%s","archiveSha256":"%s","tier":"%s"}\n' \
+      "$op_id" "$(json_escape "$candidate")" "$archive_sha" "$tier"
+    ;;
+  commit)
+    op_id="${2:-}"
+    validate_op_id "$op_id"
+    op_file="$OPS_DIR/${op_id}.json"
+    [[ -f "$op_file" ]] || { echo "Missing journal for $op_id" >&2; exit 1; }
+    cur_phase="$(json_get_str "$op_file" "phase")"
+    candidate="$(json_get_str "$op_file" "candidatePath")"
+    archive_sha="$(json_get_str "$op_file" "archiveSha256")"
+    tier="$(json_get_str "$op_file" "tier")"
+    if [[ "$cur_phase" == "committed" ]]; then
+      # Reconcile any leftover active marker owned by this already-committed operation.
+      clear_own_active_marker "$op_id"
+      printf '{"tx":"committed","operationId":"%s","path":"%s","archiveSha256":"%s","runtimeSha256":"%s","markersSha256":"%s","tier":"%s"}\n' \
+        "$op_id" "$(json_escape "$candidate")" "$archive_sha" \
+        "$(json_get_str "$op_file" "runtimeSha256")" "$(json_get_str "$op_file" "markersSha256")" "$tier"
+      exit 0
+    fi
+    require_active_owner "$op_id"
+    if [[ "$cur_phase" != "trial_ready" && "$cur_phase" != "committing" ]]; then
+      echo "Cannot commit operation $op_id from phase $cur_phase (trial_ready required)." >&2
+      exit 1
+    fi
+    if [[ -f "$DATA/qualification.json" ]]; then
+      qual_passed="$(json_get_str "$DATA/qualification.json" "passed" || true)"
+      if [[ "$qual_passed" != "true" ]]; then
+        echo "Cannot commit operation $op_id without passed qualification." >&2
+        exit 1
+      fi
+    fi
+    write_journal "$op_id" "committing" "$candidate" "$archive_sha" "$tier" \
+      "$(json_get_str "$op_file" "priorExists")" \
+      "$(json_get_str "$op_file" "priorBackendPath")" \
+      "$(json_get_str "$op_file" "priorArchiveSha256")" \
+      "$(json_get_str "$op_file" "priorTier")" \
+      "$(json_get_str "$op_file" "priorRuntimeSha256")" \
+      "$(json_get_str "$op_file" "priorMarkersSha256")" \
+      "$(json_get_str "$op_file" "priorBackendSha256")" \
+      "$(json_get_str "$op_file" "componentsTouched")"
+    final_rt="$(compute_runtime_sha "$DATA")"
+    final_mk="$(compute_markers_sha "$DATA")"
+    write_journal "$op_id" "committed" "$candidate" "$archive_sha" "$tier" \
+      "$(json_get_str "$op_file" "priorExists")" \
+      "$(json_get_str "$op_file" "priorBackendPath")" \
+      "$(json_get_str "$op_file" "priorArchiveSha256")" \
+      "$(json_get_str "$op_file" "priorTier")" \
+      "$(json_get_str "$op_file" "priorRuntimeSha256")" \
+      "$(json_get_str "$op_file" "priorMarkersSha256")" \
+      "$(json_get_str "$op_file" "priorBackendSha256")" \
+      "$(json_get_str "$op_file" "componentsTouched")" \
+      "$final_rt" "$final_mk"
+    clear_own_active_marker "$op_id"
+    printf '{"tx":"committed","operationId":"%s","path":"%s","archiveSha256":"%s","runtimeSha256":"%s","markersSha256":"%s","tier":"%s"}\n' \
+      "$op_id" "$(json_escape "$candidate")" "$archive_sha" "$final_rt" "$final_mk" "$tier"
+    ;;
+  rollback)
+    op_id="${2:-}"
+    validate_op_id "$op_id"
+    op_file="$OPS_DIR/${op_id}.json"
+    if [[ ! -f "$op_file" ]]; then
+      echo "No target activation journal for operation $op_id; refusing blind rollback." >&2
+      exit 1
+    fi
+    cur_phase="$(json_get_str "$op_file" "phase")"
+    candidate="$(json_get_str "$op_file" "candidatePath")"
+    archive_sha="$(json_get_str "$op_file" "archiveSha256")"
+    tier="$(json_get_str "$op_file" "tier")"
+    prior_exists="$(json_get_str "$op_file" "priorExists")"
+    prior_path="$(json_get_str "$op_file" "priorBackendPath")"
+    prior_sha="$(json_get_str "$op_file" "priorArchiveSha256")"
+    prior_tier="$(json_get_str "$op_file" "priorTier")"
+    prior_rt="$(json_get_str "$op_file" "priorRuntimeSha256")"
+    prior_mk="$(json_get_str "$op_file" "priorMarkersSha256")"
+    prior_bk="$(json_get_str "$op_file" "priorBackendSha256")"
+    touched="$(json_get_str "$op_file" "componentsTouched")"
+    if [[ "$cur_phase" == "committed" ]]; then
+      clear_own_active_marker "$op_id"
+      # Never blindly roll back an already committed operation.
+      printf '{"tx":"committed","operationId":"%s","path":"%s","archiveSha256":"%s","runtimeSha256":"%s","markersSha256":"%s","tier":"%s"}\n' \
+        "$op_id" "$(json_escape "$candidate")" "$archive_sha" \
+        "$(json_get_str "$op_file" "runtimeSha256")" "$(json_get_str "$op_file" "markersSha256")" "$tier"
+      exit 0
+    fi
+    if [[ "$cur_phase" == "restored" || "$cur_phase" == "no_prior" ]]; then
+      clear_own_active_marker "$op_id"
+      printf '{"tx":"%s","operationId":"%s","path":"%s","archiveSha256":"%s","runtimeSha256":"%s","markersSha256":"%s","tier":"%s"}\n' \
+        "$cur_phase" "$op_id" "$(json_escape "$prior_path")" "$prior_sha" \
+        "$(json_get_str "$op_file" "runtimeSha256")" "$(json_get_str "$op_file" "markersSha256")" "$prior_tier"
+      exit 0
+    fi
+    if [[ -f "$ACTIVE_FILE" ]]; then
+      active_owner="$(json_get_str "$ACTIVE_FILE" "operationId" || true)"
+      if [[ -n "$active_owner" && "$active_owner" != "$op_id" ]]; then
+        echo "Cannot roll back operation $op_id while active owner is $active_owner." >&2
+        exit 1
+      fi
+    fi
+    write_journal "$op_id" "restoring" "$candidate" "$archive_sha" "$tier" \
+      "$prior_exists" "$prior_path" "$prior_sha" "$prior_tier" "$prior_rt" "$prior_mk" "$prior_bk" "$touched"
+    op_backup="$BACKUPS_DIR/$op_id"
+    restore_ok=1
+    for comp in peer whisper tts native; do
+      if [[ -f "$op_backup/${comp}.state" ]]; then
+        st="$(cat "$op_backup/${comp}.state")"
+        target_dir="$DATA/runtime/$comp"
+        if [[ "$st" == "present" ]]; then
+          if [[ -d "$op_backup/$comp" ]]; then
+            if [[ -e "$target_dir" ]]; then
+              mv "$target_dir" "$DATA/runtime/.failed-${comp}-${op_id}-$$" || { restore_ok=0; break; }
+            fi
+            mv "$op_backup/$comp" "$target_dir" || { restore_ok=0; break; }
+          elif [[ ! -d "$target_dir" ]]; then
+            # Neither backup nor restored target exists.
+            restore_ok=0
+            break
+          fi
+          # If backup was already moved into target_dir by an interrupted prior rollback,
+          # fall through to the independent live inventory hash check below.
+        else
+          if [[ -e "$target_dir" ]]; then
+            mv "$target_dir" "$DATA/runtime/.failed-${comp}-${op_id}-$$" || { restore_ok=0; break; }
+          fi
+        fi
+      fi
+    done
+    if [[ "$restore_ok" == "1" && -f "$op_backup/backend.state" ]]; then
+      st="$(cat "$op_backup/backend.state")"
+      if [[ "$st" == "present" && -n "$candidate" ]]; then
+        if [[ -d "$op_backup/backend" ]]; then
+          if [[ -e "$candidate" ]]; then
+            mv "$candidate" "$DATA/backends/.failed-backend-${op_id}-$$" || restore_ok=0
+          fi
+          if [[ "$restore_ok" == "1" ]]; then
+            mv "$op_backup/backend" "$candidate" || restore_ok=0
+          fi
+        elif [[ ! -d "$candidate" ]]; then
+          restore_ok=0
+        fi
+      fi
+    fi
+    if [[ "$restore_ok" == "1" ]]; then
+      restore_markers "$op_backup" || restore_ok=0
+    fi
+    actual_rt="$(compute_runtime_sha "$DATA")"
+    actual_mk="$(compute_markers_sha "$DATA")"
+    actual_bk="$(compute_backend_sha "$prior_path")"
+    live_prior_sha=""
+    if [[ -n "$prior_path" && -f "$prior_path/.release-sha256" ]]; then
+      live_prior_sha="$(tr -d '[:space:]' < "$prior_path/.release-sha256")"
+    fi
+    if [[ "$restore_ok" != "1" || "$actual_rt" != "$prior_rt" || "$actual_mk" != "$prior_mk" || "$actual_bk" != "$prior_bk" || "$live_prior_sha" != "$prior_sha" ]]; then
+      write_journal "$op_id" "rollback_unconfirmed" "$candidate" "$archive_sha" "$tier" \
+        "$prior_exists" "$prior_path" "$prior_sha" "$prior_tier" "$prior_rt" "$prior_mk" "$prior_bk" "$touched" \
+        "$actual_rt" "$actual_mk"
+      with_admission_lock /bin/bash -c "
+        printf '{\"operationId\":\"%s\",\"phase\":\"rollback_unconfirmed\",\"candidatePath\":\"%s\",\"tier\":\"%s\",\"updatedAt\":%s}\n' \
+          \"\$1\" \"\$2\" \"\$3\" \"\$(date +%s)\" > \"\$4.tmp.\$\$\"
+        mv -f \"\$4.tmp.\$\$\" \"\$4\"
+      " _ "$op_id" "$candidate" "$tier" "$ACTIVE_FILE"
+      echo "Rollback verification failed (restore_ok=$restore_ok rt_match=$([[ "$actual_rt" == "$prior_rt" ]] && echo 1 || echo 0) mk_match=$([[ "$actual_mk" == "$prior_mk" ]] && echo 1 || echo 0) bk_match=$([[ "$actual_bk" == "$prior_bk" ]] && echo 1 || echo 0))." >&2
+      exit 1
+    fi
+    outcome="restored"
+    [[ "$prior_exists" == "false" ]] && outcome="no_prior"
+    write_journal "$op_id" "$outcome" "$candidate" "$archive_sha" "$tier" \
+      "$prior_exists" "$prior_path" "$prior_sha" "$prior_tier" "$prior_rt" "$prior_mk" "$prior_bk" "$touched" \
+      "$actual_rt" "$actual_mk"
+    clear_own_active_marker "$op_id"
+    printf '{"tx":"%s","operationId":"%s","path":"%s","archiveSha256":"%s","runtimeSha256":"%s","markersSha256":"%s","tier":"%s"}\n' \
+      "$outcome" "$op_id" "$(json_escape "${prior_path:-$candidate}")" "$live_prior_sha" "$actual_rt" "$actual_mk" "$prior_tier"
+    ;;
+  status)
+    op_id="${2:-}"
+    validate_op_id "$op_id"
+    op_file="$OPS_DIR/${op_id}.json"
+    if [[ ! -f "$op_file" ]]; then
+      echo "Unknown activation operation $op_id." >&2
+      exit 1
+    fi
+    phase="$(json_get_str "$op_file" "phase")"
+    candidate="$(json_get_str "$op_file" "candidatePath")"
+    prior_path="$(json_get_str "$op_file" "priorBackendPath")"
+    archive_sha="$(json_get_str "$op_file" "archiveSha256")"
+    prior_sha="$(json_get_str "$op_file" "priorArchiveSha256")"
+    rt_sha="$(json_get_str "$op_file" "runtimeSha256")"
+    mk_sha="$(json_get_str "$op_file" "markersSha256")"
+    tier="$(json_get_str "$op_file" "tier")"
+    if [[ "$phase" == "committed" || "$phase" == "restored" || "$phase" == "no_prior" ]]; then
+      clear_own_active_marker "$op_id"
+    fi
+    out_path="$candidate"
+    out_sha="$archive_sha"
+    if [[ "$phase" == "restored" || "$phase" == "no_prior" ]]; then
+      out_path="${prior_path:-$candidate}"
+      out_sha="$prior_sha"
+      tier="$(json_get_str "$op_file" "priorTier")"
+    fi
+    printf '{"tx":"%s","operationId":"%s","path":"%s","archiveSha256":"%s","runtimeSha256":"%s","markersSha256":"%s","tier":"%s"}\n' \
+      "$phase" "$op_id" "$(json_escape "$out_path")" "$out_sha" "$rt_sha" "$mk_sha" "$tier"
+    ;;
+  *)
+    echo "Usage: activation <inventory-runtime|inventory-markers|begin-trial|backup-component|mark-trial-ready|commit|rollback|status> ..." >&2
+    exit 2
+    ;;
+esac

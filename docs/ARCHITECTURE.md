@@ -1,4 +1,6 @@
-# Consolidated Architecture (`1.0.0-rc14`)
+# Consolidated Architecture (`1.0.0-rc14` — Historical Snapshot)
+
+> **Historical document:** This diagram and narrative reflect **`1.0.0-rc14`** (`PROTOCOL_VERSION = 14`). Current public baseline is **`1.0.0-beta.1`** (`VERSION`, `PROTOCOL_VERSION = 19`, build prefix `98.19`), which includes adaptive 4-bit low-memory supervision, automatic `uv` bootstrap, live `IT`/`EN` localization, and the 8-narrator offline Voice Library. See [PROJECT_STATE.md](PROJECT_STATE.md) and [COMPATIBILITY_RC17_RC18.md](COMPATIBILITY_RC17_RC18.md) for current state and compatibility rules.
 
 ```mermaid
 flowchart TD

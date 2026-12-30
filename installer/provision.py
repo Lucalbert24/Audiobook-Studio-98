@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import zipfile
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
@@ -240,35 +241,61 @@ def profile(name, repair=False):
         return False
     event(f"Installing the {name} Python environment…", phase="installing", component=name)
     env_dir = _runtime() / name
-    if repair and env_dir.exists():
-        shutil.rmtree(env_dir, ignore_errors=True)
-    subprocess.run([sys.executable, "-sB", "-m", "venv", "--without-pip", str(env_dir)], check=True)
-    wheelhouse = os.environ.get("STUDIO98_WHEELHOUSE", "").strip()
-    index_args = ["--no-index", "--find-links", wheelhouse] if wheelhouse else ["--index-url", "https://pypi.org/simple"]
-    prefer_uv = os.environ.get("STUDIO98_PREFER_UV", "").strip() == "1"
-    if not prefer_uv and _has_module_pip(sys.executable):
-        subprocess.run([sys.executable, "-sB", "-m", "pip", "--isolated", "--python", str(_python(name)),
-                        "install", "--no-cache-dir", "--disable-pip-version-check", "--no-input",
-                        *index_args, "--require-hashes", "--only-binary=:all:",
-                        "-r", str(lock), *(["--force-reinstall"] if repair else [])], check=True)
-    else:
-        from studio98.uv_bootstrap import ensure_uv
-        uv_bin = ensure_uv(
-            home=_home(),
-            on_progress=lambda msg, p: event(msg, p, phase="installing", component="uv"),
-        )
-        subprocess.run([
-            str(uv_bin), "pip", "install",
-            "--python", str(_python(name)),
-            "--no-cache",
-            *index_args,
-            "--require-hashes",
-            "--only-binary", ":all:",
-            "-r", str(lock),
-            *(["--reinstall"] if repair else []),
-        ], check=True)
-    marker.write_text(lock_hash)
-    return True
+    staging_dir = _runtime() / f".{name}-staging"
+    tx_id = os.environ.get("STUDIO98_TX_ID", "").strip()
+    tx_helper = _home() / "activation" / "helper" / "activation"
+    previous_dir = _runtime() / f".previous-{name}"
+    if staging_dir.exists():
+        shutil.rmtree(staging_dir, ignore_errors=True)
+    # Protect EVERY existing component before write (both repair and ordinary lock drift).
+    has_prior = env_dir.exists()
+    target_dir = staging_dir if has_prior else env_dir
+    target_python = target_dir / "bin" / "python"
+    try:
+        subprocess.run([sys.executable, "-sB", "-m", "venv", "--without-pip", str(target_dir)], check=True)
+        wheelhouse = os.environ.get("STUDIO98_WHEELHOUSE", "").strip()
+        index_args = ["--no-index", "--find-links", wheelhouse] if wheelhouse else ["--index-url", "https://pypi.org/simple"]
+        prefer_uv = os.environ.get("STUDIO98_PREFER_UV", "").strip() == "1"
+        if not prefer_uv and _has_module_pip(sys.executable):
+            subprocess.run([sys.executable, "-sB", "-m", "pip", "--isolated", "--python", str(target_python),
+                            "install", "--no-cache-dir", "--disable-pip-version-check", "--no-input",
+                            *index_args, "--require-hashes", "--only-binary=:all:",
+                            "-r", str(lock), *(["--force-reinstall"] if repair else [])], check=True)
+        else:
+            from studio98.uv_bootstrap import ensure_uv
+            uv_bin = ensure_uv(
+                home=_home(),
+                on_progress=lambda msg, p: event(msg, p, phase="installing", component="uv"),
+            )
+            subprocess.run([
+                str(uv_bin), "pip", "install",
+                "--python", str(target_python),
+                "--no-cache",
+                *index_args,
+                "--require-hashes",
+                "--only-binary", ":all:",
+                "-r", str(lock),
+                *(["--reinstall"] if repair else []),
+            ], check=True)
+        (target_dir / ".studio-requirements").write_text(lock_hash)
+        if target_dir is staging_dir:
+            if tx_id and tx_helper.is_file():
+                subprocess.run([str(tx_helper), "backup-component", tx_id, name, str(env_dir)], check=True)
+                staging_dir.rename(env_dir)
+            else:
+                if previous_dir.exists():
+                    shutil.rmtree(previous_dir, ignore_errors=True)
+                env_dir.rename(previous_dir)
+                try:
+                    staging_dir.rename(env_dir)
+                except Exception:
+                    previous_dir.rename(env_dir)
+                    raise
+        return True
+    except Exception:
+        if staging_dir.exists():
+            shutil.rmtree(staging_dir, ignore_errors=True)
+        raise
 
 
 def samples_available():
@@ -300,6 +327,103 @@ def _write_models_ready(verified_list: list[dict], *, filename: str = "models.re
     atomic_json(_runtime() / filename, {"models": verified_list, "verifiedAt": time.time()})
 
 
+def provision_whispercpp_coreml() -> bool:
+    """Provision zero-Metal whisper.cpp Core ML server binary and pinned Core ML encoder/model.
+
+    Best-effort / graceful: if Core ML artifacts cannot be downloaded (e.g. offline without seed cache),
+    returns False so standard MLX Whisper fallback remains fully operational.
+    """
+    manifest_file = ROOT / "installer" / "whispercpp-coreml.json"
+    if not manifest_file.is_file():
+        return False
+    # 1. Stage bundled zero-Metal whisper-server + dylibs into $STUDIO98_HOME/runtime/whispercpp/bin
+    bundled_bin = ROOT / "whispercpp" / "bin"
+    runtime_bin = _runtime() / "whispercpp" / "bin"
+    if (bundled_bin / "whisper-server").is_file():
+        runtime_bin.mkdir(parents=True, exist_ok=True)
+        for src in bundled_bin.iterdir():
+            dst = runtime_bin / src.name
+            if src.is_symlink():
+                dst.unlink(missing_ok=True)
+                os.symlink(os.readlink(src), dst)
+            elif src.is_file():
+                shutil.copy2(src, dst)
+    # 2. Fetch/verify pinned GGML model and Core ML encoder bundle
+    try:
+        entries = json.loads(manifest_file.read_text(encoding="utf-8"))
+        for model in entries:
+            name, revision, repo = model["name"], model["revision"], model["repo"]
+            target = _home() / "models" / repo.replace("/", "--") / revision
+            total = sum(item["bytes"] for item in model["files"])
+            done = 0
+            event(f"Checking {name}", phase="validating", component=name, totalBytes=total)
+            seed_dir = os.environ.get("STUDIO98_WHISPERCPP_CACHE_DIR", "").strip()
+            for item in model["files"]:
+                relative = item["path"]
+                file = target / relative
+                url = _model_url(repo, revision, relative)
+                last = 0.0
+
+                def progress(offset, phase="downloading_models"):
+                    nonlocal last
+                    now = time.monotonic()
+                    if now - last >= 0.25 or offset == item["bytes"]:
+                        last = now
+                        event(
+                            f"{name} · {gib(done + offset)} of {gib(total)}",
+                            (done + offset) / total if total else 1.0,
+                            phase=phase,
+                            component=name,
+                            completedBytes=done + offset,
+                            totalBytes=total,
+                            file=relative,
+                            fileBytes=item["bytes"],
+                            fileReceived=offset,
+                        )
+
+                if valid(file, item):
+                    progress(item["bytes"], phase="validating")
+                else:
+                    copied = False
+                    if seed_dir:
+                        seed_cand = Path(seed_dir) / relative
+                        if valid(seed_cand, item):
+                            file.parent.mkdir(parents=True, exist_ok=True)
+                            shutil.copy2(seed_cand, file)
+                            copied = True
+                    if not copied and cached_file(model, item, file):
+                        copied = True
+                    if copied:
+                        progress(item["bytes"], phase="validating")
+                    else:
+                        fetch(url, file, item, progress)
+                done += item["bytes"]
+            # Extract Core ML compiled encoder directory atomically
+            enc_zip = target / "ggml-large-v3-turbo-encoder.mlmodelc.zip"
+            enc_dir = target / "ggml-large-v3-turbo-encoder.mlmodelc"
+            if enc_zip.is_file() and not enc_dir.is_dir():
+                stage_dir = target / ".mlmodelc-staging"
+                if stage_dir.exists():
+                    shutil.rmtree(stage_dir, ignore_errors=True)
+                stage_dir.mkdir(parents=True, exist_ok=True)
+                with zipfile.ZipFile(enc_zip, "r") as zf:
+                    zf.extractall(stage_dir)
+                extracted = stage_dir / "ggml-large-v3-turbo-encoder.mlmodelc"
+                if extracted.is_dir():
+                    extracted.replace(enc_dir)
+                shutil.rmtree(stage_dir, ignore_errors=True)
+            _write_verified_receipt(target, model)
+        return (target / "ggml-large-v3-turbo-q5_0.bin").is_file() and (target / "ggml-large-v3-turbo-encoder.mlmodelc").is_dir()
+    except Exception as exc:
+        event(
+            f"Optional Core ML Whisper accelerator unavailable ({exc}); standard MLX Whisper remains active.",
+            phase="validating",
+            component="whispercpp_coreml",
+            coremlReady=False,
+        )
+        return False
+
+
 def main():
     mode, *flags = sys.argv[1:]
     if "--verify" in flags:
@@ -321,6 +445,9 @@ def main():
         _write_dependencies_ready()
         _, verified_models = models()
         _write_models_ready(verified_models)
+        coreml_ready = False
+        if os.environ.get("STUDIO98_SKIP_COREML_PROVISION") != "1":
+            coreml_ready = provision_whispercpp_coreml()
         # Do NOT synthesize samples or touch local.ready before guarded hardware qualification runs.
         skip_sample = os.environ.get("STUDIO98_SKIP_SAMPLE_SYNTHESIS") == "1"
         if skip_sample:
@@ -334,6 +461,7 @@ def main():
             progress=0.82 if not skip_sample else 1.0,
             dependenciesReady=True,
             modelsReady=True,
+            coremlReady=coreml_ready,
             samples=samples_available(),
         )
         return

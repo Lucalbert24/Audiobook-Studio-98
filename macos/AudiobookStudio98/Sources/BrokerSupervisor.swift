@@ -4,13 +4,13 @@ struct DiagnosticReport: Codable {
     let timestamp: String
     let appVersion: String
     let buildId: String
-    let studioHome: String
+    let studioHomeConfigured: Bool
     let hostsRegistryExists: Bool
     let controllerPythonAvailable: Bool
-    let controllerPythonPath: String
+    let controllerPythonSource: String
     let localRuntimeReady: Bool
     let brokerRunning: Bool
-    let launchURL: String?
+    let launchURLReady: Bool
     let lastError: String?
     let notes: [String]
 }
@@ -185,30 +185,53 @@ final class BrokerSupervisor: @unchecked Sendable {
         return process?.isRunning ?? false
     }
 
+    private static func redactDiagnosticText(_ raw: String, maxLength: Int = 240) -> String {
+        var text = raw.replacingOccurrences(of: #"#[^\s"'<>]+"#, with: "#[redacted]", options: .regularExpression)
+        text = text.replacingOccurrences(
+            of: #"(?i)(token|authorization|bearer|password|secret)\s*[:=]\s*[^\s,;]+"#,
+            with: "$1=[redacted]",
+            options: .regularExpression
+        )
+        let homeDir = FileManager.default.homeDirectoryForCurrentUser.path
+        if !homeDir.isEmpty {
+            text = text.replacingOccurrences(of: homeDir, with: "~")
+        }
+        text = text.replacingOccurrences(of: #"/Users/[^/\s]+"#, with: "~", options: .regularExpression)
+        text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.count > maxLength {
+            let end = text.index(text.startIndex, offsetBy: maxLength)
+            text = String(text[..<end]) + "…"
+        }
+        return text
+    }
+
     func runDiagnostics() -> DiagnosticReport {
         let fm = FileManager.default
         let home = StudioConfig.configDirectory
+        let homeExists = fm.fileExists(atPath: home.path)
         let hostsExists = fm.fileExists(atPath: StudioConfig.hostsFileURL.path)
         let localReady = fm.fileExists(atPath: home.appendingPathComponent("runtime/local.ready").path)
 
-        let candidatePythons = [
-            StudioConfig.resources.appendingPathComponent("controller-python/bin/python3.12").path,
-            StudioConfig.resources.appendingPathComponent("controller-python/bin/python3").path,
-            home.appendingPathComponent("runtime/native/bin/python").path,
-            StudioConfig.resources.appendingPathComponent(".venv/bin/python").path,
-            "/opt/homebrew/bin/python3",
-            "/Library/Developer/CommandLineTools/usr/bin/python3"
+        let candidatePythons: [(String, String)] = [
+            ("bundled", StudioConfig.resources.appendingPathComponent("controller-python/bin/python3.12").path),
+            ("bundled", StudioConfig.resources.appendingPathComponent("controller-python/bin/python3").path),
+            ("runtime", home.appendingPathComponent("runtime/native/bin/python").path),
+            ("venv", StudioConfig.resources.appendingPathComponent(".venv/bin/python").path),
+            ("homebrew", "/opt/homebrew/bin/python3"),
+            ("clt", "/Library/Developer/CommandLineTools/usr/bin/python3")
         ]
-        let foundPython = candidatePythons.first(where: { fm.isExecutableFile(atPath: $0) }) ?? ""
+        let foundPython = candidatePythons.first(where: { fm.isExecutableFile(atPath: $0.1) })
+        let pythonSource = foundPython?.0 ?? "missing"
+        let safeError = lastError.map { Self.redactDiagnosticText($0) }
 
         var notes: [String] = []
-        if foundPython.isEmpty {
+        if foundPython == nil {
             notes.append("Bundled controller Python runtime was not found inside application resources.")
         }
         if !isRunning {
             notes.append("Local loopback controller is not running. Click Retry Connection to restart it.")
         }
-        if let err = lastError {
+        if let err = safeError, !err.isEmpty {
             notes.append("Last controller error: \(err)")
         }
         if notes.isEmpty {
@@ -219,14 +242,14 @@ final class BrokerSupervisor: @unchecked Sendable {
             timestamp: ISO8601DateFormatter().string(from: Date()),
             appVersion: StudioConfig.releaseVersion,
             buildId: StudioConfig.buildIdentifier,
-            studioHome: home.path,
+            studioHomeConfigured: homeExists,
             hostsRegistryExists: hostsExists,
-            controllerPythonAvailable: !foundPython.isEmpty,
-            controllerPythonPath: foundPython,
+            controllerPythonAvailable: foundPython != nil,
+            controllerPythonSource: pythonSource,
             localRuntimeReady: localReady,
             brokerRunning: isRunning,
-            launchURL: launchURL?.absoluteString,
-            lastError: lastError,
+            launchURLReady: launchURL != nil,
+            lastError: safeError,
             notes: notes
         )
     }

@@ -4,17 +4,28 @@
  * - Renders locally bundled Nano Banana 3 panoramic raster scenes with subtle parallax
  *   and progress-driven atmospheric horizon light evolution (strictly from backend progress).
  * - Suspends animation immediately when hidden or when decorative animations are disabled.
- * - Runs 100% locally on the Mac; zero remote GPU usage.
+ * - Runs 100% locally on the MacBook; zero remote GPU usage.
  */
 
 import { GENERATED_ASSETS } from '../assets/artwork.js';
 
 export const DREAM_SCENES = [
-  { id: 'ocean', name: 'Digital Ocean at Sunset', asset: GENERATED_ASSETS.dreamOcean },
-  { id: 'disc-grid', name: 'Floating Iridescent Compact Disc', asset: GENERATED_ASSETS.dreamDisc },
-  { id: 'mall', name: 'Abandoned Luxury Shopping Mall', asset: GENERATED_ASSETS.dreamMall },
-  { id: 'coastline', name: 'Artificial Tropical Coastline', asset: GENERATED_ASSETS.dreamCoastline },
-  { id: 'statue', name: 'Classical Marble Sculpture Among Clouds', asset: GENERATED_ASSETS.dreamStatue },
+  { id: 'dream-02-floating-sculptures', name: 'Floating Sculptures Among Clouds', asset: GENERATED_ASSETS.dream02FloatingSculptures },
+  { id: 'dream-03-audio-showroom', name: 'Twilight Audio Showroom', asset: GENERATED_ASSETS.dream03AudioShowroom },
+  { id: 'dream-04-impossible-marble', name: 'Impossible Marble Colonnade', asset: GENERATED_ASSETS.dream04ImpossibleMarble },
+  { id: 'dream-06-digital-aquarium', name: 'Digital Aquarium (1998)', asset: GENERATED_ASSETS.dream06DigitalAquarium },
+  { id: 'dream-07-pastel-desert', name: 'Pastel Desert Horizon', asset: GENERATED_ASSETS.dream07PastelDesert },
+  { id: 'dream-09-cg-paradise', name: 'CG Paradise Lagoon', asset: GENERATED_ASSETS.dream09CgParadise },
+  { id: 'dream-10-sculpture-garden', name: 'Surreal Sculpture Garden', asset: GENERATED_ASSETS.dream10SculptureGarden },
+  { id: 'dream-11-crystalline-islands', name: 'Crystalline Floating Islands', asset: GENERATED_ASSETS.dream11CrystallineIslands },
+  { id: 'dream-12-cg-mountains', name: 'Retro CG Pastel Mountains', asset: GENERATED_ASSETS.dream12CgMountains },
+  { id: 'dream-13-abandoned-exhibition', name: 'Abandoned Multimedia Exhibition', asset: GENERATED_ASSETS.dream13AbandonedExhibition },
+  { id: 'dream-15-vintage-3d-world', name: 'Vintage 3D Raytraced World', asset: GENERATED_ASSETS.dream15Vintage3dWorld },
+  { id: 'dream-16-experimental-audiovisual', name: 'Experimental Audiovisual Pavilion', asset: GENERATED_ASSETS.dream16ExperimentalAudiovisual },
+  { id: 'dream-21-japanese-coast-mist', name: 'Japanese Coast in Morning Mist', asset: GENERATED_ASSETS.dream21JapaneseCoastMist },
+  { id: 'dream-28-crystalline-atoll', name: 'Crystalline Sunset Atoll', asset: GENERATED_ASSETS.dream28CrystallineAtoll },
+  { id: 'dream-29-bonus-sound-chamber', name: 'Acoustic Sound Chamber', asset: GENERATED_ASSETS.dream29BonusSoundChamber },
+  { id: 'dream-31-bonus-sgi-observatory', name: 'SGI Twilight Observatory', asset: GENERATED_ASSETS.dream31BonusSgiObservatory },
 ];
 
 const imageCache = new Map();
@@ -37,7 +48,7 @@ export class DreamModeRenderer {
   constructor(canvas) {
     this.canvas = canvas;
     this.ctx = canvas.getContext('2d');
-    this.scene = 'ocean';
+    this.scene = DREAM_SCENES[0].id;
     this.progress = 0;
     this.running = false;
     this.reduceMotion = false;

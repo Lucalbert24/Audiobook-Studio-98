@@ -1,10 +1,13 @@
 """Resumable narration, book verification and assembly."""
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import partial
 import gc
+import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import subprocess
@@ -12,8 +15,8 @@ import sys
 import time
 
 from studio98.text import atomic_json, load_json, sha
-from studio98.manifest import checked_manifest, initialize
-from studio98.book import RATE, assemble, checkpoint, final_verified, make_plan, processed_checkpoint, save_audio, save_processed_audio, temporary_file
+from studio98.manifest import checked_manifest, digest, initialize
+from studio98.book import AssemblyProof, RATE, assemble, checkpoint, final_verified, make_plan, processed_checkpoint, save_audio, save_processed_audio, temporary_file
 from studio98.engine import InvalidOutput
 from studio98.runtime import GateStop, mlx_lease, python, thermal_status
 from studio98.supervisor import (
@@ -101,7 +104,7 @@ def read_groups(directory, manifest):
     return receipts, index
 
 
-def render_group(engine, directory, manifest, rows):
+def render_group(engine, directory, manifest, rows, *, on_chunk_committed=None):
     import soundfile as sf
     from studio98.book import waveform
 
@@ -144,12 +147,15 @@ def render_group(engine, directory, manifest, rows):
                     raise InvalidOutput("Missing, duplicate or unassigned narration output")
                 saved[output.id] = save_audio(directory, pending[output.id], manifest["id"],
                                               output.audio, output.frames, "studio")
+                if on_chunk_committed is not None:
+                    wav_path = directory / "wav" / f"{output.id:07}.wav"
+                    on_chunk_committed(pending[output.id], wav_path, saved[output.id])
     if len(saved) != len(rows):
         raise InvalidOutput("The narration engine returned an incomplete group")
     return [saved[r["id"]] for r in rows]
 
 
-def synthesise(store, ident, directory, manifest, preview, *, factory=narration_factory, lease=mlx_lease):
+def synthesise(store, ident, directory, manifest, preview, *, factory=narration_factory, lease=mlx_lease, on_chunk_committed=None):
     rows = manifest["chunks"]
     groups, offset = read_groups(directory, manifest)
     preview_samples = sum(g["samples"] for g in groups)
@@ -172,7 +178,7 @@ def synthesise(store, ident, directory, manifest, preview, *, factory=narration_
                 batch = rows[offset:offset + manifest["config"]["batch"]]
                 started = time.monotonic()
                 try:
-                    records = render_group(engine, directory, manifest, batch)
+                    records = render_group(engine, directory, manifest, batch, on_chunk_committed=on_chunk_committed)
                 except GateStop as gate_err:
                     append_memory_telemetry(directory, {
                         "event": "gate_stop",
@@ -362,9 +368,13 @@ def windows(directory, manifest, target, ids=None, *, originals=False, postproce
         destination = target / "windows" / filename
         if not destination.is_file() or sha(destination) != saved["sha256"]:
             temporary_file(destination, lambda path: shutil.copyfile(wav, path))
-        records.append({"chapter": row["id"], "sourceChapter": row["chapter"], "start": row["start"],
-                        "end": row["end"], "text": row["text"], "file": filename, "sha256": saved["sha256"],
-                        "seconds": saved["seconds"], "flags": saved.get("flags", [])})
+        win_row = {"chapter": row["id"], "sourceChapter": row["chapter"], "start": row["start"],
+                   "end": row["end"], "text": row["text"], "file": filename, "sha256": saved["sha256"],
+                   "seconds": saved["seconds"], "flags": saved.get("flags", [])}
+        if row.get("normalizer"):
+            win_row["normalizer"] = row["normalizer"]
+            win_row["spoken_text"] = row.get("spoken_text") or row["text"]
+        records.append(win_row)
     cfg = manifest.get("config") or {}
     is_adaptive = bool(cfg.get("adaptive_memory"))
     execution_profile = (
@@ -381,6 +391,10 @@ def windows(directory, manifest, target, ids=None, *, originals=False, postproce
             "adaptive_memory": is_adaptive,
             "low_memory": bool(cfg.get("low_memory")),
             "executionProfile": execution_profile,
+            **({"whisper_backend": cfg["whisper_backend"]} if cfg.get("whisper_backend") else {}),
+            **({"allow_backend_fallback": bool(cfg["allow_backend_fallback"])} if "allow_backend_fallback" in cfg else {}),
+            **({"whispercpp_server": cfg["whispercpp_server"]} if cfg.get("whispercpp_server") else {}),
+            **({"whispercpp_model": cfg["whispercpp_model"]} if cfg.get("whispercpp_model") else {}),
         },
         "windows": records,
     })
@@ -677,14 +691,36 @@ def score(
     stage_runner=process_stage,
     stabilizer=wait_for_memory_stabilization,
     sleep_fn=time.sleep,
+    whispercpp_server=None,
+    precomputed_asr=None,
 ):
     from studio98.recognize import count_valid_receipts, resolve_adaptive_memory
+
+    win_manifest = load_json(directory / "windows.json")
+    win_cfg = win_manifest.get("config") or {}
+    backend_fallback_meta = None
+    if not peer and win_cfg.get("whisper_backend") == "whispercpp_coreml":
+        from studio98.beta3_runtime import resolve_whispercpp_coreml, score_windows_with_whispercpp
+        srv_bin, mod_path = resolve_whispercpp_coreml(win_cfg)
+        if whispercpp_server is not None or (srv_bin is not None and mod_path is not None):
+            return score_windows_with_whispercpp(
+                directory, win_manifest, server=whispercpp_server, precomputed=precomputed_asr
+            )
+        if not win_cfg.get("allow_backend_fallback"):
+            raise StudioError(
+                "recognizer_unavailable",
+                "Requested whispercpp_coreml backend is unavailable (server binary or Core ML model missing).",
+            )
+        backend_fallback_meta = {
+            "requested": "whispercpp_coreml",
+            "effective": "mlx-whisper",
+            "reason": "coreml_runtime_or_model_unavailable",
+        }
 
     exe = python("peer" if peer else "whisper")
     command = ["score", directory]
     if peer:
         command.append("--peer")
-    win_manifest = load_json(directory / "windows.json")
     expected = len(win_manifest["windows"])
     name = "matched-peer" if peer else "matched-whisper"
     progress_file = directory / (name + "-progress.json")
@@ -704,12 +740,24 @@ def score(
                            verificationProgress=done / expected, verifiedChunks=checked,
                            verificationTotalChunks=total, recognizer="qwen-asr" if peer else "whisper")
 
+    def _finalize_matched():
+        res = load_json(directory / (name + ".json"))
+        if backend_fallback_meta is not None:
+            res = {
+                **res,
+                "requestedBackend": backend_fallback_meta["requested"],
+                "effectiveBackend": backend_fallback_meta["effective"],
+                "fallback": backend_fallback_meta,
+            }
+            atomic_json(directory / (name + ".json"), res)
+        return res
+
     if not use_adaptive:
         stage_runner(store, ident, command, log_path,
                      "recognizer_failed", "The local recognizer did not finish. Check job diagnostics.",
                      python=exe, on_poll=progress if directory.name in {"verification", "secondary"} else None,
                      idle_seconds=900)
-        return load_json(directory / (name + ".json"))
+        return _finalize_matched()
 
     state_dir = store.directory(ident)
 
@@ -739,7 +787,7 @@ def score(
         stabilizer=stabilizer,
         sleep_fn=sleep_fn,
     )
-    return load_json(directory / (name + ".json"))
+    return _finalize_matched()
 
 
 def stamp():
@@ -759,14 +807,17 @@ def scan_audio(directory, manifest):
         seen[digest] = row["text"]
 
 
-def verify_content(store, ident, directory, manifest):
+def verify_content(store, ident, directory, manifest, *, whispercpp_server=None, precomputed_raw=None):
     from studio98.recovery import recover, recovery_status
     from studio98.quality import screening, suspicion
 
     started = time.monotonic()
     target = directory / "verification"
     records = windows(directory, manifest, target, originals=True)
-    primary = {row["chapter"]: row for row in score(store, ident, target)["segments"]}
+    primary = {
+        row["chapter"]: row
+        for row in score(store, ident, target, whispercpp_server=whispercpp_server, precomputed_asr=precomputed_raw)["segments"]
+    }
     flagged = {row["chapter"] for row in records if suspicion(primary[row["chapter"]], row["flags"])}
     secondary = {}
     if flagged:
@@ -829,16 +880,195 @@ def extract_cached(directory, source, expected):
     return {**value, "cover": payload}
 
 
+@dataclass(frozen=True)
+class VerifiedReviewEvidence:
+    """Genuinely validated review evidence snapshot produced only by validate_review_evidence."""
+
+    job_id: str
+    evidence_sha256: str
+    audio_binding_sha256: str
+    phase: str
+    narrator_id: str
+    postprocess_id: str
+    verified: dict
+    ordered_chunks: tuple[tuple[int, str, str], ...]
+
+
+def audio_binding_snapshot(directory, manifest, job_id, narrator_id, postprocess_id, phase):
+    """Compute canonical waveform binding digest and exact ordered chunk hashes ((id, raw_sha, out_sha), ...)."""
+    if not isinstance(manifest, dict) or not manifest.get("id"):
+        return None, None
+    rows = []
+    ordered = []
+    effective_pp = "none" if phase == "raw" else (postprocess_id or "none")
+    for row in manifest.get("chunks", []):
+        _, raw_rec = checkpoint(directory, row, manifest["id"])
+        if raw_rec is None:
+            return None, None
+        if phase == "raw" or effective_pp == "none":
+            out_sha = raw_rec["sha256"]
+        else:
+            _, pp_rec = processed_checkpoint(directory, row, manifest["id"], effective_pp, raw_rec["sha256"])
+            if pp_rec is None:
+                return None, None
+            out_sha = pp_rec["sha256"]
+        rows.append([row["id"], raw_rec["sha256"], out_sha])
+        ordered.append((int(row["id"]), raw_rec["sha256"], out_sha))
+    return digest([job_id, manifest["id"], narrator_id or "", effective_pp, phase, rows]), tuple(ordered)
+
+
+def audio_binding_sha256(directory, manifest, job_id, narrator_id, postprocess_id, phase):
+    """Compute a deterministic digest binding review/verification evidence to exact chunk WAV bytes."""
+    binding, _ = audio_binding_snapshot(directory, manifest, job_id, narrator_id, postprocess_id, phase)
+    return binding
+
+
+def archive_verification_snapshot(directory, evidence_path):
+    """Persist an immutable copy of verification.json under verification/history/<sha>.json."""
+    if not evidence_path.is_file():
+        return None
+    raw_bytes = evidence_path.read_bytes()
+    ev_sha = hashlib.sha256(raw_bytes).hexdigest()
+    history_dir = directory / "verification" / "history"
+    history_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    target = history_dir / f"{ev_sha}.json"
+    if not target.is_file():
+        temporary_file(target, lambda path: path.write_bytes(raw_bytes))
+    elif sha(target) != ev_sha:
+        raise StudioError("artifact_conflict", "Archived verification history digest mismatch.")
+    return ev_sha
+
+
+def _verify_archived_raw_snapshot(directory, raw_sha):
+    """Verify an archived raw verification snapshot exists by digest and passed/is valid."""
+    if not isinstance(raw_sha, str) or not re.fullmatch(r"[a-f0-9]{64}", raw_sha):
+        return False
+    target = directory / "verification" / "history" / f"{raw_sha}.json"
+    if not target.is_file() or sha(target) != raw_sha:
+        return False
+    try:
+        archived = load_json(target)
+    except (OSError, ValueError):
+        return False
+    if not isinstance(archived, dict):
+        return False
+    if not all(archived.get(field) is True for field in ("sourceComplete", "chapterStructureChecked", "waveformsChecked")):
+        return False
+    if _has_missing_peer_evidence(archived):
+        return False
+    return True
+
+
+def validate_review_evidence(directory, job, *, expected_sha=None):
+    """Verify that stored review evidence, manifest, peer checks, raw history, and current WAVs all match."""
+    if job.get("pendingReset"):
+        raise StudioError("conflict", "Job reset is in progress; review evidence is invalid.")
+    evidence = directory / "verification.json"
+    verification = job.get("verification") or {}
+    target_sha = expected_sha or verification.get("reviewEvidenceSha256")
+    if not target_sha or not evidence.is_file() or sha(evidence) != target_sha:
+        raise StudioError("conflict", "This review evidence is stale or missing.")
+    verified = load_json(evidence)
+    if _has_missing_peer_evidence(verified):
+        raise StudioError("conflict", "Missing peer ASR verification cannot be approved; resume verification.")
+    manifest_path = directory / "manifest.json"
+    if not manifest_path.is_file():
+        raise StudioError("artifact_conflict", "Mandatory book manifest is missing; review evidence cannot be approved.")
+    try:
+        manifest = checked_manifest(directory)
+    except (OSError, ValueError, KeyError) as error:
+        raise StudioError("artifact_conflict", "Book manifest is invalid; review evidence cannot be approved.") from error
+    from studio98.narrators import resolve_narrator
+    lang = manifest["config"].get("language", job.get("language", "it"))
+    narrator_meta = resolve_narrator(lang, job.get("narrator"))
+    postprocess_id = narrator_meta["postprocess"]
+    phase = "processed" if (postprocess_id != "none" and (verified.get("postprocessScreen") is not None or verified.get("reviewPhase") == "processed")) else "raw"
+    expected_binding = verified.get("audioBindingSha256")
+    if not isinstance(expected_binding, str) or len(expected_binding) != 64:
+        raise StudioError("artifact_conflict", "Review evidence lacks a valid waveform binding; resume verification.")
+    current_binding, ordered_chunks = audio_binding_snapshot(
+        directory, manifest, job["jobId"], narrator_meta["id"], postprocess_id, phase
+    )
+    if current_binding is None or current_binding != expected_binding:
+        raise StudioError("artifact_conflict", "The flagged audio changed or is missing; resume verification.")
+    if phase == "processed":
+        raw_ev_sha = verified.get("rawEvidenceSha256")
+        if raw_ev_sha is not None and not _verify_archived_raw_snapshot(directory, raw_ev_sha):
+            raise StudioError("artifact_conflict", "Archived raw verification snapshot is missing or invalid; resume verification.")
+        raw_acc = verified.get("rawReviewAcceptance")
+        if raw_acc is not None:
+            if not isinstance(raw_acc, dict) or not _verify_archived_raw_snapshot(directory, raw_acc.get("evidenceSha256")):
+                raise StudioError("artifact_conflict", "Archived raw review approval is missing or invalid; resume verification.")
+    return VerifiedReviewEvidence(
+        job_id=job["jobId"],
+        evidence_sha256=target_sha,
+        audio_binding_sha256=current_binding,
+        phase=phase,
+        narrator_id=narrator_meta["id"],
+        postprocess_id=postprocess_id if phase == "processed" else "none",
+        verified=verified,
+        ordered_chunks=ordered_chunks,
+    )
+
+
 def accepted_review(job, evidence):
     approval = job.get("reviewAcceptance")
     return approval if approval and evidence.is_file() and approval["evidenceSha256"] == sha(evidence) else None
 
 
-def can_publish(evidence, approval):
+def _has_missing_peer_evidence(evidence):
+    issues = evidence.get("reviewIssues")
+    if not isinstance(issues, list):
+        return False
+    return any(isinstance(item, dict) and item.get("code") == "missing_peer_evidence" for item in issues)
+
+
+def _raw_can_proceed(evidence, approval, directory=None):
     if not all(evidence.get(field) is True for field in ("sourceComplete", "chapterStructureChecked", "waveformsChecked")):
         return False
-    screen = evidence["asrContentScreen"]
-    return screen in {"passed", "passed_with_warnings"} or (screen == "needs_review" and approval is not None)
+    if _has_missing_peer_evidence(evidence):
+        return False
+    screen = evidence.get("asrContentScreen")
+    if screen in {"passed", "passed_with_warnings"}:
+        return True
+    if screen != "needs_review":
+        return False
+    if approval is not None and isinstance(approval, dict) and isinstance(approval.get("evidenceSha256"), str):
+        return True
+    raw_approval = evidence.get("rawReviewAcceptance")
+    if not isinstance(raw_approval, dict):
+        return False
+    raw_sha = raw_approval.get("evidenceSha256")
+    if not isinstance(raw_sha, str) or not re.fullmatch(r"[a-f0-9]{64}", raw_sha):
+        return False
+    if directory is not None:
+        return _verify_archived_raw_snapshot(directory, raw_sha)
+    return True
+
+
+def can_publish(evidence, approval, directory=None):
+    if not _raw_can_proceed(evidence, approval, directory=directory):
+        return False
+    postprocess_id = evidence.get("postprocess", "none") or "none"
+    pp_screen = evidence.get("postprocessScreen")
+    if postprocess_id != "none":
+        if pp_screen is None:
+            return False
+        if pp_screen not in {"passed", "passed_with_warnings"}:
+            if pp_screen != "needs_review" or approval is None:
+                return False
+    elif pp_screen is not None and pp_screen not in {"passed", "passed_with_warnings"}:
+        if pp_screen != "needs_review" or approval is None:
+            return False
+    raw_approval = approval or evidence.get("rawReviewAcceptance")
+    pp_unresolved = evidence.get("postprocessUnresolved") or []
+    if pp_unresolved and approval is None:
+        return False
+    if evidence.get("unresolved") and raw_approval is None and approval is None:
+        return False
+    if evidence.get("unresolved") and postprocess_id != "none" and pp_screen == "needs_review" and approval is None:
+        return False
+    return True
 
 
 def execute(store, job, *, synth=isolated_synthesis, verify=verify_content, counter=narration_counter, identify=narration_identity):
@@ -917,49 +1147,206 @@ def execute(store, job, *, synth=isolated_synthesis, verify=verify_content, coun
     evidence = directory / "verification.json"
     approval = accepted_review(job, evidence)
     if not job["previewOnly"]:
-        final = final_verified(directory, manifest, postprocess_id)
-        if final and evidence.is_file():
+        evidence_sha = sha(evidence) if evidence.is_file() else None
+        if evidence.is_file():
             verified = load_json(evidence)
-            if (final.get("contentSha256") == sha(evidence)
+            phase = "processed" if postprocess_id != "none" else "raw"
+            expected_binding = verified.get("audioBindingSha256")
+            current_binding = audio_binding_sha256(directory, manifest, ident, narrator_meta["id"], postprocess_id, phase)
+            binding_ok = (
+                isinstance(expected_binding, str)
+                and len(expected_binding) == 64
+                and current_binding is not None
+                and current_binding == expected_binding
+            )
+            final = (
+                final_verified(
+                    directory,
+                    manifest,
+                    postprocess_id,
+                    expected_content_sha=evidence_sha,
+                    expected_binding_sha=expected_binding,
+                )
+                if binding_ok
+                else None
+            )
+            if (final
+                    and final.get("contentSha256") == evidence_sha
                     and verified.get("postprocess", "none") == postprocess_id
-                    and can_publish(verified, approval)):
+                    and binding_ok
+                    and can_publish(verified, approval, directory=directory)):
                 return ready(store, ident, manifest, final, verified, approval)
     store.progress(ident, "synthesizing", progress=12, totalChunks=len(manifest["chunks"]),
                    totalChapters=manifest["chunks"][-1]["chapter"])
-    groups = synth(store, ident, directory, manifest, job["previewOnly"])
-    if job["previewOnly"]:
-        artifact = preview_artifact(directory, manifest, postprocess_id)
-        return store.update(ident, "preview_ready", preview=artifact)
-    store.check_cancel(ident)
-    scan_audio(directory, manifest)
-    store.progress(ident, "verifying", progress=75, verificationProgress=0,
-                   completedChunks=len(manifest["chunks"]), totalChunks=len(manifest["chunks"]))
-    verified = load_json(evidence) if approval else verify(store, ident, directory, manifest)
-    if verified.get("recoveredChunks"):
+    conc_session = None
+    if (
+        manifest["config"].get("beta3_concurrent_pipeline")
+        and not job["previewOnly"]
+    ):
+        from studio98.beta3_runtime import ProductionConcurrentSession
+        conc_session = ProductionConcurrentSession(
+            directory,
+            manifest,
+            postprocess_id,
+            dsp_workers=int(manifest["config"].get("beta3_dsp_workers", 4)),
+        )
+        if not conc_session.try_start():
+            conc_session = None
+    try:
+        if conc_session is not None:
+            if synth is synthesise:
+                groups = synth(store, ident, directory, manifest, job["previewOnly"], on_chunk_committed=conc_session.on_chunk_committed)
+                conc_session.mark_synth_finished()
+            else:
+                # Production default (isolated_synthesis): keep isolated child TTS worker & supervisor intact
+                # and drive concurrent ASR + DSP progressively from durable committed WAV checkpoints!
+                conc_session.start_checkpoint_watcher(checkpoint)
+                try:
+                    groups = synth(store, ident, directory, manifest, job["previewOnly"])
+                finally:
+                    conc_session.mark_synth_finished()
+                    conc_session.stop_checkpoint_watcher()
+            conc_session.finish_and_promote(save_processed_audio)
+        else:
+            groups = synth(store, ident, directory, manifest, job["previewOnly"])
+        if job["previewOnly"]:
+            artifact = preview_artifact(directory, manifest, postprocess_id)
+            return store.update(ident, "preview_ready", preview=artifact)
+        store.check_cancel(ident)
         scan_audio(directory, manifest)
-    if postprocess_id != "none" and can_publish(verified, approval):
-        render_postprocess(directory, manifest, postprocess_id)
-        if not approval:
-            pp_target = directory / f"verification-{postprocess_id}"
-            pp_records = windows(directory, manifest, pp_target, originals=False, postprocess_id=postprocess_id)
-            pp_primary = {row["chapter"]: row for row in score(store, ident, pp_target)["segments"]}
-            from studio98.quality import screening
-            pp_issues, pp_uncertain, pp_rates = screening(pp_records, pp_primary, {}, manifest["config"].get("language", "it"))
-            pp_remaining = sorted({issue["chunkId"] for issue in pp_issues})
-            verified = {**verified, "postprocess": postprocess_id,
-                        "postprocessScreen": "needs_review" if pp_remaining else "passed",
-                        "unresolved": sorted(set(verified.get("unresolved", [])) | set(pp_remaining)),
-                        "reviewIssues": verified.get("reviewIssues", []) + pp_issues}
+        store.progress(ident, "verifying", progress=75, verificationProgress=0,
+                       completedChunks=len(manifest["chunks"]), totalChunks=len(manifest["chunks"]))
+        if approval:
+            verified = load_json(evidence)
+        elif conc_session is not None and verify is verify_content:
+            verified = verify(
+                store, ident, directory, manifest,
+                whispercpp_server=conc_session.server,
+                precomputed_raw=conc_session.precomputed_raw,
+            )
+        else:
+            verified = verify(store, ident, directory, manifest)
+        if verified.get("recoveredChunks"):
+            scan_audio(directory, manifest)
+        # Archive raw snapshot before promoting to processed phase so raw approval/pass is backed by immutable history.
+        raw_evidence_sha = verified.get("rawEvidenceSha256")
+        if verified.get("postprocessScreen") is None:
+            if not evidence.is_file():
+                atomic_json(evidence, verified)
+            raw_evidence_sha = archive_verification_snapshot(directory, evidence)
+        if postprocess_id != "none" and _raw_can_proceed(verified, approval, directory=directory):
+            pre_binding, _ = audio_binding_snapshot(directory, manifest, ident, narrator_meta["id"], postprocess_id, "processed")
+            prior_valid = (
+                verified.get("postprocess") == postprocess_id
+                and verified.get("postprocessScreen") in {"passed", "passed_with_warnings", "needs_review"}
+                and not _has_missing_peer_evidence(verified)
+                and (
+                    verified.get("audioBindingSha256") is not None
+                    and pre_binding is not None
+                    and verified.get("audioBindingSha256") == pre_binding
+                )
+            )
+            if not prior_valid:
+                (directory / "assembly.json").unlink(missing_ok=True)
+                if verified.get("postprocessScreen") is not None:
+                    store.clear_review_acceptance(ident)
+            render_postprocess(directory, manifest, postprocess_id)
+            post_binding, _ = audio_binding_snapshot(directory, manifest, ident, narrator_meta["id"], postprocess_id, "processed")
+            same_binding = prior_valid and post_binding is not None and post_binding == pre_binding
+            if not (approval and same_binding):
+                (directory / "assembly.json").unlink(missing_ok=True)
+                if verified.get("postprocessScreen") is not None:
+                    store.clear_review_acceptance(ident)
+                from studio98.quality import screening, suspicion
+                lang = manifest["config"].get("language", "it")
+                pp_target = directory / f"verification-{postprocess_id}"
+                pp_records = windows(directory, manifest, pp_target, originals=False, postprocess_id=postprocess_id)
+                pp_primary = {
+                    row["chapter"]: row
+                    for row in score(
+                        store, ident, pp_target,
+                        whispercpp_server=conc_session.server if conc_session is not None else None,
+                        precomputed_asr=conc_session.precomputed_proc if conc_session is not None else None,
+                    )["segments"]
+                }
+                if conc_session is not None:
+                    conc_session.close()
+                    conc_session = None
+                pp_flagged = {
+                    row["chapter"]
+                    for row in pp_records
+                    if suspicion(pp_primary[row["chapter"]], row["flags"], source_text=row["text"], default_language=lang)
+                }
+                pp_secondary = {}
+                if pp_flagged:
+                    pp_desk = pp_target / "secondary"
+                    windows(directory, manifest, pp_desk, pp_flagged, originals=False, postprocess_id=postprocess_id)
+                    pp_secondary = {row["chapter"]: row for row in score(store, ident, pp_desk, peer=True)["segments"]}
+                # Verify processed waveforms did not drift while scoring windows.
+                post_score_binding, _ = audio_binding_snapshot(directory, manifest, ident, narrator_meta["id"], postprocess_id, "processed")
+                if post_binding is not None and post_score_binding != post_binding:
+                    raise StudioError("artifact_conflict", "Processed waveforms changed during verification; resume verification.")
+                pp_issues, pp_uncertain, pp_rates = screening(pp_records, pp_primary, pp_secondary, lang)
+                pp_remaining = sorted({issue["chunkId"] for issue in pp_issues})
+                pp_screen = (
+                    "needs_review" if pp_remaining
+                    else "passed_with_warnings" if pp_uncertain or pp_rates
+                    else "passed"
+                )
+                prior_raw_approval = approval if (approval and verified.get("postprocessScreen") is None) else verified.get("rawReviewAcceptance")
+                attempt = int(verified.get("reviewAttempt") or 0) + 1
+                verified = {
+                    **verified,
+                    "postprocess": postprocess_id,
+                    "postprocessScreen": pp_screen,
+                    "postprocessUnresolved": pp_remaining,
+                    "reviewPhase": "processed",
+                    "reviewAttempt": attempt,
+                    **({"audioBindingSha256": post_binding} if post_binding else {}),
+                    **({"rawEvidenceSha256": raw_evidence_sha} if raw_evidence_sha else {}),
+                    "unresolved": sorted(set(pp_remaining) if pp_remaining else (set(verified.get("unresolved", [])) if not prior_raw_approval else set())),
+                    "reviewIssues": pp_issues,
+                    **({"rawReviewAcceptance": prior_raw_approval} if prior_raw_approval else {}),
+                }
+                atomic_json(evidence, verified)
+                # Re-bind approval to the updated processed-audio evidence checksum.
+                approval = accepted_review(job, evidence)
+        else:
+            raw_binding, _ = audio_binding_snapshot(directory, manifest, ident, narrator_meta["id"], "none", "raw")
+            verified = {
+                **verified,
+                "postprocess": postprocess_id,
+                "reviewPhase": "raw",
+                **({"audioBindingSha256": raw_binding} if raw_binding else {}),
+            }
             atomic_json(evidence, verified)
-    else:
-        verified = {**verified, "postprocess": postprocess_id}
-        atomic_json(evidence, verified)
-    if not can_publish(verified, approval):
+            archive_verification_snapshot(directory, evidence)
+    finally:
+        if conc_session is not None:
+            conc_session.close()
+    if not can_publish(verified, approval, directory=directory):
         return store.update(ident, "needs_review", verification={**verified, "reviewEvidenceSha256": sha(evidence)},
                             error={"code": "content_review", "message": "Review the flagged audio before approving delivery."})
     store.check_cancel(ident)
     store.progress(ident, "assembling", progress=90, verificationProgress=1)
-    final = assemble(directory, manifest, postprocess_id=postprocess_id)
+    content_sha = sha(evidence)
+    final_phase = "processed" if postprocess_id != "none" else "raw"
+    proof_binding, proof_chunks = audio_binding_snapshot(
+        directory, manifest, ident, narrator_meta["id"], postprocess_id, final_phase
+    )
+    if proof_binding is None or proof_chunks is None or proof_binding != verified.get("audioBindingSha256"):
+        raise StudioError("artifact_conflict", "Approved waveforms changed before assembly; resume verification.")
+    proof = AssemblyProof(
+        job_id=ident,
+        manifest_id=manifest["id"],
+        narrator_id=narrator_meta["id"],
+        postprocess_id=postprocess_id,
+        phase=final_phase,
+        evidence_sha256=content_sha,
+        audio_binding_sha256=proof_binding,
+        ordered_chunks=proof_chunks,
+    )
+    final = assemble(directory, manifest, postprocess_id=postprocess_id, content_sha=content_sha, proof=proof)
     metadata = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format_tags",
                                "-of", "json", str(directory / "audiobook.m4b")],
                               check=True, capture_output=True)
@@ -969,9 +1356,10 @@ def execute(store, job, *, synth=isolated_synthesis, verify=verify_content, coun
     ):
         raise StudioError("metadata_mismatch", "The assembled M4B metadata differs from the book manifest.")
     store.check_cancel(ident)
-    # A cached assembly is only reusable if it is bound to this verification receipt.
-    final["contentSha256"] = sha(directory / "verification.json")
-    atomic_json(directory / "assembly.json", final)
+    if not evidence.is_file() or sha(evidence) != content_sha or final.get("contentSha256") != content_sha:
+        raise StudioError("artifact_conflict", "Assembled M4B receipt does not match current verified evidence.")
+    if final.get("audioBindingSha256") != proof.audio_binding_sha256:
+        raise StudioError("artifact_conflict", "Assembled M4B receipt does not match approved waveform binding.")
     total = sum(g["seconds"] for g in groups)
     job_metrics = store.get(ident)
     resources = [load_json(path) for path in (directory / "resource-history").glob("*.json")]
@@ -989,14 +1377,28 @@ def execute(store, job, *, synth=isolated_synthesis, verify=verify_content, coun
 
 
 def ready(store, ident, manifest, final, verified, approval=None):
-    name = f'{manifest["title"]} - {manifest["author"]}.m4b' if manifest["author"] else f'{manifest["title"]}.m4b'
+    from studio98.cli import filename as safe_filename
+    raw_name = f'{manifest["title"]} - {manifest["author"]}.m4b' if manifest["author"] else f'{manifest["title"]}.m4b'
+    name = safe_filename(raw_name)
     quality = {key: verified[key] for key in ("verifiedChunks", "problematicChunks", "recoveredChunks", "manualReviewChunks")
                if key in verified}
     if approval and "manualReviewChunks" in quality:
         quality["manualReviewChunks"] = 0
-    store.progress(ident, "remote_ready", progress=96, verificationProgress=1, **quality)
-    return store.update(ident, "remote_ready", verification={**verified, **quality, "m4bValidated": True,
-                        **({"userAcceptedReview": approval} if approval else {})}, artifact={
-        "filename": name, "size": final["bytes"], "sha256": final["sha256"],
-        "durationSeconds": final["audio_s"], "chapters": len(final["chapters"])},
-        remoteCompletedAt=stamp())
+    return store.publish_ready(
+        ident,
+        verification={
+            **verified,
+            **quality,
+            "m4bValidated": True,
+            **({"userAcceptedReview": approval} if approval else {}),
+        },
+        artifact={
+            "filename": name,
+            "size": final["bytes"],
+            "sha256": final["sha256"],
+            "durationSeconds": final["audio_s"],
+            "chapters": len(final["chapters"]),
+        },
+        remote_completed_at=stamp(),
+        **quality,
+    )

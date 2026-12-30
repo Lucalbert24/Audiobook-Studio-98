@@ -151,6 +151,30 @@ fi
 export MAMBA_ROOT_PREFIX="$STUDIO98_HOME/runtime/conda"
 export PIP_CONFIG_FILE=/dev/null
 
+tx_id="${STUDIO98_TX_ID:-}"
+tx_managed="${STUDIO98_TX_MANAGED:-0}"
+tx_helper="$STUDIO98_HOME/activation/helper/activation"
+if [[ -n "$tx_id" ]]; then
+  mkdir -p "$STUDIO98_HOME/activation/helper"
+  if [[ -x "$ROOT/installer/activation" && "$ROOT/installer/activation" != "$tx_helper" ]]; then
+    cp -p "$ROOT/installer/activation" "$tx_helper.tmp.$$"
+    chmod 700 "$tx_helper.tmp.$$"
+    mv -f "$tx_helper.tmp.$$" "$tx_helper"
+  fi
+  tx_tier="${STUDIO98_TX_TIER:-6bit}"
+  tx_archive_sha="${STUDIO98_TX_ARCHIVE_SHA:-}"
+  tx_prior_path="${STUDIO98_TX_PRIOR_PATH:-}"
+  "$tx_helper" begin-trial "$tx_id" "$ROOT" "$tx_archive_sha" "$tx_tier" "$tx_prior_path" </dev/null
+fi
+
+tx_fail_rollback() {
+  local rc="$1"
+  if [[ -n "$tx_id" && -x "$tx_helper" ]]; then
+    "$tx_helper" rollback "$tx_id" </dev/null || true
+  fi
+  exit "$rc"
+}
+
 if [[ "$native_ready" == 0 ]]; then
   cache_dir="$STUDIO98_HOME/runtime/.cache"
   mkdir -p "$cache_dir"
@@ -160,36 +184,93 @@ if [[ "$native_ready" == 0 ]]; then
   printf '%s\n' '{"phase":"installing","message":"Downloading the native audio and PDF bootstrap"}'
   mamba_url="${STUDIO98_MAMBA_URL:-https://micro.mamba.pm/api/micromamba/osx-arm64/2.5.0}"
   if [[ ! -f "$mamba_archive" ]]; then
-    curl -q -fsSL -C - --retry 3 --max-time 180 "$mamba_url" -o "$mamba_archive.part"
+    curl -q -fsSL -C - --retry 3 --max-time 180 "$mamba_url" -o "$mamba_archive.part" </dev/null || tx_fail_rollback 1
     mv "$mamba_archive.part" "$mamba_archive"
   fi
   tar -xjf "$mamba_archive" -C "$tmp" bin/micromamba || {
     rm -f "$mamba_archive"
-    curl -q -fsSL --retry 3 --max-time 180 "$mamba_url" -o "$mamba_archive"
-    tar -xjf "$mamba_archive" -C "$tmp" bin/micromamba
+    curl -q -fsSL --retry 3 --max-time 180 "$mamba_url" -o "$mamba_archive" </dev/null || tx_fail_rollback 1
+    tar -xjf "$mamba_archive" -C "$tmp" bin/micromamba || tx_fail_rollback 1
   }
-  printf '%s  %s\n' '22953898e3cfd63c680d696a204c7858ce7f10a10c271bda7e6defd63370ee41' "$tmp/bin/micromamba" | shasum -a 256 -c - >/dev/null
+  printf '%s  %s\n' '22953898e3cfd63c680d696a204c7858ce7f10a10c271bda7e6defd63370ee41' "$tmp/bin/micromamba" | shasum -a 256 -c - >/dev/null || tx_fail_rollback 1
   printf '%s\n' '{"phase":"installing","message":"Installing pinned Python, FFmpeg, Poppler, and Tesseract"}'
   staging_native="$STUDIO98_HOME/runtime/.native-staging"
   rm -rf "$staging_native"
-  "$tmp/bin/micromamba" create --no-rc --yes --always-copy --prefix "$staging_native" --file "$ROOT/installer/native.lock" >/dev/null
+  "$tmp/bin/micromamba" create --no-rc --yes --always-copy --prefix "$staging_native" --file "$ROOT/installer/native.lock" </dev/null >/dev/null || tx_fail_rollback 1
   for tool in python ffmpeg ffprobe pdftotext pdftoppm pdftohtml pdfinfo tesseract; do
-    [[ -x "$staging_native/bin/$tool" ]] || { echo "Missing native executable $tool." >&2; exit 1; }
+    [[ -x "$staging_native/bin/$tool" ]] || { echo "Missing native executable $tool." >&2; tx_fail_rollback 1; }
   done
-  rm -rf "$native"
-  mv "$staging_native" "$native"
+  if [[ -n "$tx_id" && -x "$tx_helper" ]]; then
+    "$tx_helper" backup-component "$tx_id" native "$native" </dev/null || tx_fail_rollback 1
+    if ! mv "$staging_native" "$native"; then
+      tx_fail_rollback 1
+    fi
+  else
+    prev_native="$STUDIO98_HOME/runtime/.previous-native"
+    rm -rf "$prev_native"
+    if [[ -d "$native" ]]; then
+      mv "$native" "$prev_native"
+    fi
+    if ! mv "$staging_native" "$native"; then
+      if [[ -d "$prev_native" ]]; then
+        mv "$prev_native" "$native"
+      fi
+      exit 1
+    fi
+  fi
   touch "$native/.studio-ready"
 fi
 
 export PATH="$native/bin:$PATH"
 flag="${3:-}"
-"$native/bin/python" -sB "$ROOT/installer/provision.py" local "$flag"
+if ! "$native/bin/python" -sB "$ROOT/installer/provision.py" local "$flag" </dev/null; then
+  if [[ -n "$tx_id" && -x "$tx_helper" ]]; then
+    tx_fail_rollback 1
+  fi
+  prev_native="$STUDIO98_HOME/runtime/.previous-native"
+  if [[ -d "$prev_native" ]]; then
+    rm -rf "$native"
+    mv "$prev_native" "$native"
+  fi
+  exit 1
+fi
 
 # Skip qualification only when explicitly requested (e.g., --install-only, --low-memory-4bit, or isolated mock-model test).
+# Staged installs (such as --low-memory-4bit) intentionally leave the transaction in phase=trial
+# so the caller runs guarded qualification and then commits (or rolls back) the same owned operation.
 if [[ "$flag" == "--install-only" || "$flag" == "--low-memory-4bit" || "${STUDIO98_SKIP_QUALIFICATION:-0}" == "1" || "${STUDIO98_SKIP_SAMPLE_SYNTHESIS:-0}" == "1" ]]; then
   exit 0
 fi
 
 # Run guarded qualification + consolidated single-load optional sample generation.
-# Exit code 20 leaves dependencies.ready and models.ready intact so the user can resume or choose Low-Memory 4-bit / Remote Mac.
-exec "$native/bin/python" -sB -m studio98.qualify --auto-provision
+qual_rc=0
+if [[ -n "${STUDIO98_TX_TIER:-}" ]]; then
+  "$native/bin/python" -sB -m studio98.qualify --auto-provision --quantization "${STUDIO98_TX_TIER}" </dev/null || qual_rc=$?
+else
+  "$native/bin/python" -sB -m studio98.qualify --auto-provision </dev/null || qual_rc=$?
+fi
+if [[ "$qual_rc" != "0" ]]; then
+  if [[ -n "$tx_id" && -x "$tx_helper" ]]; then
+    tx_fail_rollback "$qual_rc"
+  fi
+  exit "$qual_rc"
+fi
+
+if [[ -n "$tx_id" && -x "$tx_helper" ]]; then
+  if [[ "$tx_managed" == "1" ]]; then
+    "$tx_helper" mark-trial-ready "$tx_id" </dev/null || tx_fail_rollback 1
+    decision=""
+    if IFS= read -r -t 60 decision; then
+      if [[ "$decision" == "commit $tx_id" ]]; then
+        "$tx_helper" commit "$tx_id" </dev/null
+        exit 0
+      fi
+    fi
+    "$tx_helper" rollback "$tx_id" </dev/null || true
+    exit 1
+  else
+    "$tx_helper" mark-trial-ready "$tx_id" </dev/null || tx_fail_rollback 1
+    "$tx_helper" commit "$tx_id" </dev/null || tx_fail_rollback 1
+  fi
+fi
+exit 0

@@ -49,6 +49,12 @@ SUSTAINED_CHUNKS_4BIT = (
 )
 
 
+def _write_qualification_atomic(target_qual: Path, result: dict) -> None:
+    from studio98.provisioning import admission_lock
+    with admission_lock(target_qual.parent):
+        atomic_json(target_qual, result)
+
+
 def _qual_path(qual_path: Path | None = None, home: Path | None = None) -> Path:
     if qual_path is not None:
         return Path(qual_path)
@@ -551,7 +557,7 @@ def run_qualification(
             "timestamp": time.time(),
             "stages": {},
         }
-        atomic_json(target_qual, result)
+        _write_qualification_atomic(target_qual, result)
         return result
 
     deps_ok = bool(hw.get("dependenciesReady"))
@@ -649,7 +655,7 @@ def run_qualification(
         "timestamp": time.time(),
         "stages": stages,
     }
-    atomic_json(target_qual, result)
+    _write_qualification_atomic(target_qual, result)
     if runtime_dir.is_dir():
         local_ready.touch()
     return result

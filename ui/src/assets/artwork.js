@@ -22,13 +22,62 @@ export const GENERATED_ASSETS = {
   aboutStudio: './src/assets/generated/about-studio.webp',
   oracleBust: './src/assets/generated/oracle-bust.webp',
   mallAtrium: './src/assets/generated/mall-atrium.webp',
+  mallAtriumB: './src/assets/generated/mall-atrium-b.webp',
   archivesStudio: './src/assets/generated/archives-studio.webp',
   websiteBanner: './src/assets/generated/website-banner.webp',
+
+  // Product Catalog 1998 (V2 approved)
+  catalogHeader: './src/assets/generated/catalog-header.webp',
+  catalogMr2000: './src/assets/generated/catalog-mr2000.webp',
+  catalogDf98: './src/assets/generated/catalog-df98.webp',
+  catalogOm56: './src/assets/generated/catalog-om56.webp',
+  catalogPnp1: './src/assets/generated/catalog-pnp1.webp',
+  catalogDscd: './src/assets/generated/catalog-dscd.webp',
+  catalogAs98p: './src/assets/generated/catalog-as98p.webp',
+
+  // Legacy Dreamscape aliases (preserved for backwards compatibility)
   dreamOcean: './src/assets/generated/dream-ocean.webp',
   dreamDisc: './src/assets/generated/dream-disc.webp',
   dreamMall: './src/assets/generated/dream-mall.webp',
   dreamCoastline: './src/assets/generated/dream-coastline.webp',
   dreamStatue: './src/assets/generated/dream-statue.webp',
+
+  // Dreamscape Mode — 16 approved scenes
+  dream02FloatingSculptures: './src/assets/generated/dreamscape/dream-02-floating-sculptures.webp',
+  dream03AudioShowroom: './src/assets/generated/dreamscape/dream-03-audio-showroom.webp',
+  dream04ImpossibleMarble: './src/assets/generated/dreamscape/dream-04-impossible-marble.webp',
+  dream06DigitalAquarium: './src/assets/generated/dreamscape/dream-06-digital-aquarium.webp',
+  dream07PastelDesert: './src/assets/generated/dreamscape/dream-07-pastel-desert.webp',
+  dream09CgParadise: './src/assets/generated/dreamscape/dream-09-cg-paradise.webp',
+  dream10SculptureGarden: './src/assets/generated/dreamscape/dream-10-sculpture-garden.webp',
+  dream11CrystallineIslands: './src/assets/generated/dreamscape/dream-11-crystalline-islands.webp',
+  dream12CgMountains: './src/assets/generated/dreamscape/dream-12-cg-mountains.webp',
+  dream13AbandonedExhibition: './src/assets/generated/dreamscape/dream-13-abandoned-exhibition.webp',
+  dream15Vintage3dWorld: './src/assets/generated/dreamscape/dream-15-vintage-3d-world.webp',
+  dream16ExperimentalAudiovisual: './src/assets/generated/dreamscape/dream-16-experimental-audiovisual.webp',
+  dream21JapaneseCoastMist: './src/assets/generated/dreamscape/dream-21-japanese-coast-mist.webp',
+  dream28CrystallineAtoll: './src/assets/generated/dreamscape/dream-28-crystalline-atoll.webp',
+  dream29BonusSoundChamber: './src/assets/generated/dreamscape/dream-29-bonus-sound-chamber.webp',
+  dream31BonusSgiObservatory: './src/assets/generated/dreamscape/dream-31-bonus-sgi-observatory.webp',
+
+  // Virtual Desktop Wallpapers — 5 approved artworks
+  wp02RetroCgi: './src/assets/generated/wallpapers/wp-02-retro-cgi.webp',
+  wp08RetroCgiPoster: './src/assets/generated/wallpapers/wp-08-v2-retrocgi-poster.webp',
+  wp03CityPop: './src/assets/generated/wallpapers/wp-03-city-pop.webp',
+  wp05TranslucentY2k: './src/assets/generated/wallpapers/wp-05-translucent-y2k.webp',
+  wp06SurrealDream: './src/assets/generated/wallpapers/wp-06-surreal-dream.webp',
+
+  // Physical Media Editions — 10 approved artworks
+  mediaJewel01: './src/assets/generated/physical-media/jewel-01-retro-cgi-v2.webp',
+  mediaJewel02: './src/assets/generated/physical-media/jewel-02-city-pop-v2.webp',
+  mediaJewel03: './src/assets/generated/physical-media/jewel-03-hifi-studio-v2.webp',
+  mediaCd01: './src/assets/generated/physical-media/cd-01-translucent-v2.webp',
+  mediaCd03: './src/assets/generated/physical-media/cd-03-retro-cgi-v2.webp',
+  mediaCassette01: './src/assets/generated/physical-media/cassette-01-hifi-studio-v2.webp',
+  mediaCassette02: './src/assets/generated/physical-media/cassette-02-translucent-v2.webp',
+  mediaCassette03: './src/assets/generated/physical-media/cassette-03-analog-v2.webp',
+  mediaMd01: './src/assets/generated/physical-media/md-01-translucent-v2.webp',
+  mediaMd02: './src/assets/generated/physical-media/md-02-hifi-studio-v2.webp',
 };
 
 /**

@@ -1,27 +1,36 @@
-# Audiobook Studio 98 — `v1.0.0-beta.1` Public Beta Release Notes
+# Audiobook Studio 98 — `v1.0.0-beta.3` Public Pre-Release Notes
 
-`v1.0.0-beta.1` (`PROTOCOL_VERSION = 19`, build prefix `98.19.*`) is the **first public GitHub beta** of **Audiobook Studio 98 — Luca Alberti Edition** for Apple Silicon Macs (`arm64`, macOS 26+).
+`v1.0.0-beta.3` (commit `e18b9e1`, build `98.19.20261230162152`, `PROTOCOL_VERSION = 19`) is the **Beta 3 pre-release** of **Audiobook Studio 98 — Luca Alberti Edition** for Apple Silicon Macs (`arm64`, macOS 26+), physically qualified on **Mac mini M2 Pro 16 GB**.
 
 ## Highlights
 
-- **Validated Production Synthesis & Phase 25 Reliability Fixes:**
-  - Retains the frozen, dual-ASR-validated **Mistral Voxtral 4B TTS** production synthesis engine (`mlx-community/Voxtral-4B-TTS-2603-mlx-6bit` rev `11682c79d1bdda7a500fa146276459e3c6e253ad` default; opt-in `4-bit` rev `f98fc91b9cb5adc7dab56102c690458276c14c6a` for 8 GB Macs) and mathematically equivalent `VoxtralAccelerator`.
-  - Integrates Phase 25's `wrap_cancel_guard` memory-guard phase forwarding fix (`loading` → `stabilizing` → `inference` across synthesis and recovery), per-group accelerator telemetry, pinned ARM64 `uv 0.13.16` automatic bootstrap (`uv_bootstrap.py`, zero reliance on global `uv` or `pip`), and venv-symlink-safe Voice DSP capability probing (`narrators.py`).
-  - Excludes all unvalidated Phase 26 experimental acoustic/Euler research harnesses.
-- **Integrated Voice Library (8 Complete ~2-Minute Demonstrations):**
-  - Bundles high-quality offline mono 24 kHz AAC-LC (`.m4a`, `64 kbps`, `6.75 MiB` total) demonstrations for every production narrator — **Italian:** `Original` (`106.6s`), `Gravitas` (`111.5s`), `Classic` (`98.3s`); **English:** `Neutral Male` (`103.8s`), `Neutral Female` (`126.7s`), `Casual Male` (`103.0s`), `Casual Female` (`111.0s`), `Cheerful Female` (`129.5s`) — preserving natural narrator tempo and verified with **Whisper large-v3-turbo** (`0.94%–2.19%` WER) and **Qwen3-ASR-0.6B** (`1.57%–3.14%` WER).
-  - Includes a Win98 audio deck with play, pause, interactive HTTP `Range` (`206 Partial Content`) seek bar, duration counter, bilingual literary passage (*La lanterna dell'orologiaio* / *The Clockmaker's Lantern*), and instant zero-model playback.
-- **Complete Italian (`IT`) & English (`EN`) Localization:**
-  - Pre-setup language selection screen suggesting the macOS system language (falling back to English for unsupported locales) and persisting `interfaceLocale` in `~/Library/Application Support/Studio98 Public/ui-preferences.json`.
-  - Compact **`IT | EN`** switcher in the bottom-right Win98 taskbar for instant live switching without restarting the app, controller, audio deck, or active conversions.
-  - Strictly independent `interfaceLocale` and `audiobookLanguage` settings across centralized localization dictionaries (`220+` verified keys with 100% IT/EN parity).
-- **Transparent Hardware Compatibility Guidance:**
-  - Recommends Apple Silicon with **16 GB+ unified memory** while preserving full **8 GB experimental 4-bit Low-Memory** support (no hard 16 GB minimum), hardware qualification, adaptive memory guards, automatic checkpoint-boundary worker recycling, and checkpoint recovery across README, onboarding, host setup, and conversion settings.
-- **MIT Open-Source Code License & Public Release Documentation:**
-  - Original source code and UI artwork are now released under the **MIT License** ([LICENSE](LICENSE)), while preserving **CC BY-NC 4.0** attribution for Voxtral models and bundled Voice Library audio ([MODEL-LICENSES.md](MODEL-LICENSES.md)) and optional user-provisioned **GPL-3.0** Voice DSP ([THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)).
-  - Added bilingual `README.md`, updated English ([docs/INSTALL.md](docs/INSTALL.md), [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)) and Italian ([docs/INIZIA-QUI.md](docs/INIZIA-QUI.md)) guides, [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), and GitHub issue templates.
+- **Text Normalization V2 (Default ON):**
+  - Pure-Python deterministic Italian & English linguistic compiler with symmetric ASR alignment and an independent semantic source guard (protecting numbers, signs, negations, Italian contrastive accents, elided articles, and negative controls).
+  - Measured Italian WER dropped from `12.92%` (Beta 2 `8dd3b68`) to **`2.31%`** (**5.6× reduction**), with `1,591/1,591` frozen benchmark cases passing and zero negative-control corruptions.
+- **Sequential Core ML Whisper Default (Mode C) + Explicit MLX Fallback:**
+  - Bundles a signed zero-Metal ARM64 `whisper.cpp` Core ML server (`metal=0, coreml=1`) inside `Audiobook Studio 98.app` and provisions pinned SHA-256-verified `ggml-large-v3-turbo-q5_0.bin` (`547 MiB`) + `ggml-large-v3-turbo-encoder.mlmodelc.zip` (`1.09 GiB`) during standard local setup.
+  - **1.30× faster end-to-end** than Beta 2 (`81.64 s` median vs `105.93 s`, `RTF 0.892`, **2.3× faster ASR** than MLX, `3/3` clean passes, `46–47%` min free RAM, `0.0 MiB` swap growth).
+  - If Core ML is unavailable, `pipeline.score()` falls back **explicitly** to `mlx-whisper` and records fallback telemetry in `matched-whisper.json` (never silent degradation).
+  - Concurrent TTS+ASR (`beta3_concurrent_pipeline`) remains **OFF by default on 16 GB Macs** after physical qualification showed `E1` failing 1/3 runs (`min_free = 28%`) and `E2`/`E4` exceeding 16 GB unified-memory headroom.
+- **Long-Form & 3-Hour Sustained Qualification (Mac mini M2 Pro 16 GB, Mode C):**
+  - **Italian Long-Form:** `57.21 min` audio (`85` chunks, `157.13 MiB` raw WAV) in `22.84 min` (`RTF 0.400`, `1.78%` WER, `min_free 38%`, `0.0 MiB` swap growth).
+  - **English Long-Form:** `43.43 min` audio (`65` chunks, `119.29 MiB` raw WAV) in `14.61 min` (`RTF 0.336`, `1.67%` WER, `min_free 49%`, `0.0 MiB` swap growth).
+  - **3-Hour Sustained Audiobook:** **`183.03 min` (3.05 h)** (`269` chunks, `502.71 MiB` raw WAV) in `70.63 min` (**`RTF 0.386`**, **`1.37%` WER**, `7` automatic recoveries, `0` resumes, `min_free 40%`, **`0.0 MiB` swap growth**, `max_vm_pressure_level = 1`).
+- **Adaptive Responsive Win98 Windowing & Integrity Hardening:**
+  - Continuous responsive window sizing across desktop resolutions, live drag/maximize/minimize with viewport clamping, and WKWebView viewport sync (`42/42` UI tests PASS).
+  - Shared verified-snapshot primitive across ASR/DSP/promotion, streaming O(1)-memory TOCTOU-safe M4B assembly, generation-fenced fallback quiescence, and `222/222` Python tests + 25-cycle ASan native lifecycle PASS.
 
-## Signing & Upgrade Compatibility Notes
+## Initial Model Downloads, Hardware Scope & Signing Limitations
 
-- **Code Signing:** `Audiobook Studio 98.app` is strictly ad-hoc signed (`codesign --verify --deep --strict`, `notarized: false`). Verify `SHA256SUMS` before launch; if Gatekeeper prompts, use **System Settings → Privacy & Security → Open Anyway** or `xattr -dr com.apple.quarantine "/Applications/Audiobook Studio 98.app"`.
-- **RC17 / RC18 Compatibility:** Existing local installations, `hosts.json`, cached models, completed audiobooks, and interrupted job WAV/ASR checkpoints remain 100% compatible. Remote SSH hosts running RC18 display **Update to 1.0.0-beta.1** in **Manage Hosts…** and upgrade atomically while preserving remote `runtime/`, `models/`, and `jobs/`.
+- **Initial Local Model Downloads:** ~`6.1 GiB` MLX models (`Voxtral-4B-TTS-2603-mlx-6bit`, `whisper-large-v3-turbo`, `Qwen3-ASR-0.6B-8bit`) + `1.63 GiB` Core ML Whisper (`ggerganov/whisper.cpp` rev `5359861c739e955e79d9a303bcbc70fb988958b1`), all resumable HTTP `Range` + SHA-256 verified.
+- **Hardware Qualification Scope:** Physically certified on **Mac mini M2 Pro 16 GB** (`Voxtral-4B-TTS-2603-mlx-6bit`, sequential Mode C). **8 GB Apple Silicon Macs** (kept strictly sequential) and **multi-Mac SSH setups** are **not physically certified** for `v1.0.0-beta.3`.
+- **Code Signing & Notarization:** `Audiobook Studio 98.app` is **ad-hoc signed** (`codesign --verify --deep --strict`, `Signature=adhoc`, **`notarized: false`**) and **not Apple-notarized**. Verify `SHA256SUMS` before launch, then use `Install Audiobook Studio 98.command`, **System Settings → Privacy & Security → Open Anyway**, or `xattr -dr com.apple.quarantine "/Applications/Audiobook Studio 98.app"`.
+- **Upgrade Compatibility:** Upgrading over Beta 1 / Beta 2 preserves all existing audiobooks, cached models, checkpoints, and `ui-preferences.json` under `~/Library/Application Support/Studio98 Public`.
+
+## Verified Release Assets (`SHA256SUMS`)
+
+- `Audiobook-Studio-98-1.0.0-beta.3-macos-arm64.dmg` — `b61ff66bd2c4e5e8fc960b6f46fb19327c5fd1b78afbc1783a5ec66cb0d8c0ec`
+- `Audiobook-Studio-98-1.0.0-beta.3-macos-arm64.zip` — `d689877ae9e400931016a1d800fe61d8a58fb4aba2b112967c0b2ae65e7e4b1c`
+- `Install Audiobook Studio 98.command` — `4168fcdb77dd6b704f7d7e6305a013044423d9ca0305566536c171157502c361`
+- `release-manifest.json` — `f0d88a0d99a7787fcef6f66dcebd0d9531f61a6eed6cd91a663f80e978f6b291`
+- `Audiobook-Studio-98-1.0.0-beta.3-source.zip` — `36323b16d9f27d88f9a821895ac2453d5fb8290d2a7b6db7543b055690bb57e0`

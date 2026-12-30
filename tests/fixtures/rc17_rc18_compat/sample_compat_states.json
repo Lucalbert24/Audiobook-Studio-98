@@ -1,0 +1,84 @@
+{
+  "schemaVersion": 1,
+  "provenance": "sanitized-synthetic-rc17-rc18-contract-fixtures",
+  "containsPrivateUserData": false,
+  "states": {
+    "rc17_partial_raw_wav": {
+      "jobId": "1111111111111111111111111111111111111111111111111111111111111111",
+      "status": "synthesizing",
+      "data": {
+        "sourceName": "sample-it.txt",
+        "extension": ".txt",
+        "sourceSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "language": "it",
+        "narrator": "gravitas",
+        "profile": {
+          "id": "voxtral-it",
+          "language": "it",
+          "fingerprint": "legacy-rc17-fp-it",
+          "settings": {"language": "it", "quantization": "4bit"}
+        },
+        "title": "Sample Book IT",
+        "author": "Test Author",
+        "previewOnly": false
+      }
+    },
+    "rc18_remote_ready_incomplete_artifact": {
+      "jobId": "2222222222222222222222222222222222222222222222222222222222222222",
+      "status": "remote_ready",
+      "data": {
+        "sourceName": "sample-en.txt",
+        "extension": ".txt",
+        "sourceSha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "language": "en",
+        "narrator": "neutral_female",
+        "profile": {
+          "id": "voxtral-en",
+          "language": "en",
+          "fingerprint": "legacy-rc18-fp-en",
+          "settings": {"language": "en", "quantization": "6bit"}
+        },
+        "title": "Sample Book EN",
+        "author": "Test Author",
+        "previewOnly": false
+      }
+    },
+    "rc18_completed_verified": {
+      "jobId": "3333333333333333333333333333333333333333333333333333333333333333",
+      "status": "completed_verified",
+      "data": {
+        "sourceName": "verified-it.txt",
+        "extension": ".txt",
+        "sourceSha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "language": "it",
+        "narrator": "classic",
+        "profile": {
+          "id": "voxtral-it",
+          "language": "it",
+          "fingerprint": "legacy-rc18-fp-it",
+          "settings": {"language": "it", "quantization": "6bit"}
+        },
+        "title": "Verified Sample",
+        "author": "Test Author",
+        "previewOnly": false,
+        "artifact": {
+          "filename": "Verified Sample - Test Author.m4b",
+          "size": 102400,
+          "sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "durationSeconds": 12.5,
+          "chapters": 1
+        },
+        "verification": {
+          "sourceComplete": true,
+          "chapterStructureChecked": true,
+          "waveformsChecked": true,
+          "asrContentScreen": "passed",
+          "postprocess": "classic",
+          "postprocessScreen": "passed",
+          "unresolved": [],
+          "m4bValidated": true
+        }
+      }
+    }
+  }
+}

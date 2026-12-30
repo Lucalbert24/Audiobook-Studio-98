@@ -126,7 +126,8 @@ class MultiHostTests(unittest.TestCase):
 
         healthy_hw = {"appleSilicon": True, "arch": "arm64", "ramGb": 16.0, "diskFreeGb": 50.0,
                       "localRuntimeReady": True, "modelsReady": True, "missingModels": [], "viable": True, "reason": "Ready."}
-        with mock.patch("studio98.broker.hardware_capabilities", return_value=healthy_hw):
+        ready_verdict = {"ready": True, "state": "ready", "conversionEnabled": True, "selectedQuantization": "6bit", "dependenciesReady": True, "selectedWeightsReady": True, "missingComponents": []}
+        with mock.patch("studio98.broker.hardware_capabilities", return_value=healthy_hw), mock.patch("studio98.provisioning.assess_host_readiness", return_value=ready_verdict):
             # 1. Upload job on local host
             ct1, body1 = encode_multipart([("language", "it"), ("hostId", "local"), ("title", "Local Book")], ("local.epub", self.epub_bytes))
             st, raw = self._req("POST", "/api/v1/uploads", body=body1, content_type=ct1)
@@ -190,7 +191,8 @@ class MultiHostTests(unittest.TestCase):
             self.assertNotEqual(st, 201)
 
         # 3. After GUI local install + qualification, local upload succeeds while remote host remains intact
-        with mock.patch("studio98.broker.hardware_capabilities", return_value=qualified_hw):
+        ready_8gb = {"ready": True, "state": "ready", "conversionEnabled": True, "selectedQuantization": "6bit", "lowMemoryProfile": True, "dependenciesReady": True, "selectedWeightsReady": True, "missingComponents": []}
+        with mock.patch("studio98.broker.hardware_capabilities", return_value=qualified_hw), mock.patch("studio98.provisioning.assess_host_readiness", return_value=ready_8gb):
             ct, payload = encode_multipart([("language", "it"), ("hostId", "local"), ("title", "8GB Local")], ("b.epub", self.epub_bytes))
             st, raw = self._req("POST", "/api/v1/uploads", body=payload, content_type=ct)
             self.assertEqual(st, 201, raw)

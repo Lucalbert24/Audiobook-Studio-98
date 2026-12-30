@@ -11,9 +11,14 @@ def suspicion(row, flags, *, source_text=None, default_language="it"):
     bilingual = bool(source_text and has_bilingual_translation_pair(source_text, default_language))
     foreign = bool(source_text and has_foreign_content(source_text, default_language))
     rep_limit = 8 if bilingual else 2
-    edit_limit = max(5, .6 * row["words"]) if foreign else max(5, .4 * row["words"])
-    return bool(flags or row["multiword_deletions"] or row["repeated_trigrams"] >= rep_limit or
-                sum(row[k] for k in ("insertions", "substitutions", "deletions")) >= edit_limit)
+    words = row.get("words", 0)
+    edit_limit = max(5, .6 * words) if foreign else max(5, .4 * words)
+    guard = row.get("source_guard") or {}
+    semantic_critical = bool(guard.get("semantic_critical"))
+    total_edits = sum(row.get(k, 0) for k in ("insertions", "substitutions", "deletions"))
+    short_total_mismatch = bool(0 < words <= 4 and total_edits >= words)
+    return bool(flags or semantic_critical or short_total_mismatch or row.get("multiword_deletions")
+                or row.get("repeated_trigrams", 0) >= rep_limit or total_edits >= edit_limit)
 
 
 def omission_runs(indices):
@@ -94,11 +99,23 @@ def screening(records, primary, secondary, default_language="it"):
         source_text = row["text"]
         if not suspicion(first, flags, source_text=source_text, default_language=default_language):
             continue
-        peer = secondary[ident]
         acoustic = [flag for flag in flags if flag != "rate"]
         if acoustic:
             issues.append({"chunkId": ident, "code": "audio_quality", "flags": acoustic})
+        peer = secondary.get(ident)
+        if peer is None:
+            issues.append({"chunkId": ident, "code": "missing_peer_evidence"})
+            uncertainty.append(ident)
+            if "rate" in flags:
+                rate_advisories.append(ident)
+            continue
         content = content_faults(first, peer, tokens(source_text))
+        if (
+            not content
+            and (first.get("source_guard") or {}).get("semantic_critical")
+            and (peer.get("source_guard") or {}).get("semantic_critical")
+        ):
+            content = [{"code": "semantic_mismatch"}]
         issues.extend({"chunkId": ident, **issue} for issue in content)
         if not content and (
             suspicion(first, [], source_text=source_text, default_language=default_language)

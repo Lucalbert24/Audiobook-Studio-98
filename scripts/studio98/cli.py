@@ -60,17 +60,28 @@ def upload(store, request, body):
         narrator_meta = resolve_narrator(language, request.get("narrator"))
     except ValueError as error:
         raise StudioError("bad_request", str(error)) from error
-    from studio98.qualify import load_qualification
-    from studio98.runtime import hardware_capabilities
-    hw = hardware_capabilities()
-    qual = load_qualification()
-    if hw.get("ramGb") and hw["ramGb"] < 12.0 and not (qual and qual.get("passed")):
-        raise StudioError(
-            "hardware_unviable",
-            "Complete Hardware Qualification on this low-memory Mac before starting conversion.",
-        )
-    low_mem = bool(qual and qual.get("passed") and qual.get("lowMemoryProfile"))
-    quant = "4bit" if (qual and qual.get("passed") and qual.get("quantizationTier") == "4bit") else "6bit"
+    from studio98.provisioning import admission_lock, assess_host_readiness, inspect_local_environment
+    store_home = store.root.parent if isinstance(getattr(store, "root", None), Path) else None
+    requested_quant = request.get("quantization")
+
+    def _admit_target():
+        if store_home is None:
+            raise StudioError("host_not_ready", "Processing host home is unavailable.")
+        insp = inspect_local_environment(home=store_home)
+        verdict = insp.get("readiness") or assess_host_readiness(insp)
+        if not verdict.get("ready"):
+            state = verdict.get("state")
+            code = "qualification_required" if state == "qualification_required" else "host_not_ready"
+            raise StudioError(code, f"Processing host is not ready for conversion ({state}).")
+        active_quant = str(verdict.get("selectedQuantization") or "6bit")
+        if requested_quant is not None and str(requested_quant) != active_quant:
+            raise StudioError(
+                "host_not_ready",
+                f"Requested quantization '{requested_quant}' does not match host profile '{active_quant}'.",
+            )
+        return bool(verdict.get("lowMemoryProfile")), active_quant
+
+    low_mem, quant = _admit_target()
     selected = profile(language, voice=narrator_meta["voice"], low_memory=low_mem, quantization=quant)
     start = request.get("start", True)
     if type(start) is not bool:
@@ -93,21 +104,36 @@ def upload(store, request, body):
                 magic = stream.read(8)
             if (ext == ".epub" and not magic.startswith(b"PK\x03\x04")) or (ext == ".pdf" and not magic.startswith(b"%PDF-")):
                 raise StudioError("unsupported_source", "The uploaded file does not match the declared format.")
+            def _admit_before_commit():
+                low_mem_after, quant_after = _admit_target()
+                if (low_mem_after, quant_after) != (low_mem, quant):
+                    raise StudioError("host_not_ready", "Host readiness or profile changed during upload.")
+
             source_hash = hasher.hexdigest()
             ident = digest([source_hash, selected["fingerprint"], ext, ANALYSIS_REVISION, title, author])
             directory = store.directory(ident)
-            directory.mkdir(mode=0o700, exist_ok=True)
-            target = directory / ("source" + ext)
-            try:
-                os.link(pending, target)
-            except FileExistsError:
-                if sha(target) != source_hash:
-                    raise StudioError("source_conflict", "Stored upload checksum differs.")
-            existing = store.insert(ident, {"sourceName": name, "extension": ext, "sourceSha256": source_hash,
-                "language": selected["language"], "profile": selected, "narrator": narrator_meta["id"],
-                "titleOverride": title, "authorOverride": author,
-                "title": title or Path(name).stem, "author": author, "previewOnly": False},
-                status="queued" if start else "uploaded")
+            with admission_lock(store_home):
+                _admit_before_commit()
+                directory.mkdir(mode=0o700, exist_ok=True)
+                target = directory / ("source" + ext)
+                try:
+                    os.link(pending, target)
+                except FileExistsError:
+                    if sha(target) != source_hash:
+                        raise StudioError("source_conflict", "Stored upload checksum differs.")
+                existing = store.insert(ident, {"sourceName": name, "extension": ext, "sourceSha256": source_hash,
+                    "language": selected["language"], "profile": selected, "narrator": narrator_meta["id"],
+                    "titleOverride": title, "authorOverride": author,
+                    "title": title or Path(name).stem, "author": author, "previewOnly": False},
+                    status="queued" if start else "uploaded",
+                    admit=_admit_before_commit)
+            existing_narrator = existing.get("narrator")
+            if existing_narrator and existing_narrator != narrator_meta["id"]:
+                raise StudioError(
+                    "conflict",
+                    f"An existing job for this source already uses narrator '{existing_narrator}' "
+                    f"(requested '{narrator_meta['id']}').",
+                )
             if start and existing["status"] in {"uploaded", "preview_ready"}:
                 existing = start_job(store, ident)
             return existing
@@ -115,7 +141,22 @@ def upload(store, request, body):
             pending.unlink(missing_ok=True)
 
 
-def selected_job(store, ident, analysis_sha, selection):
+def complete_pending_reset(store, ident):
+    """Archive old verification by hash, retire active derived receipts, and clear pendingReset."""
+    directory = store.directory(ident)
+    evidence = directory / "verification.json"
+    if evidence.is_file():
+        from studio98.pipeline import archive_verification_snapshot
+        try:
+            archive_verification_snapshot(directory, evidence)
+        except (OSError, StudioError):
+            pass
+    for stale in ("assembly.json", "preview.json", "verification.json"):
+        (directory / stale).unlink(missing_ok=True)
+    return store.clear_pending_reset(ident)
+
+
+def selected_job(store, ident, analysis_sha, selection, narrator=None):
     if not isinstance(analysis_sha, str) or not re.fullmatch(r"[a-f0-9]{64}", analysis_sha):
         raise StudioError("bad_request", "Chapter selection requires the current analysis checksum.")
     parent = store.get(ident)
@@ -142,6 +183,7 @@ def selected_job(store, ident, analysis_sha, selection):
         extracted = json.loads((original / "extracted.json").read_text(encoding="utf-8"))
         sections = extracted["sections"]
         seen_ranges = {}
+        last_position = (0, 0)
         clean_structure = []
         for item in structure:
             if not isinstance(item, dict) or not isinstance(item.get("sources"), list) or not item["sources"]:
@@ -163,10 +205,13 @@ def selected_job(store, ident, analysis_sha, selection):
                     raise StudioError("bad_request", "Invalid split offsets in custom chapter structure.")
                 if not raw_sec[start:end].strip():
                     raise StudioError("bad_request", "Split span contains no readable text.")
+                if (sec_idx, start) < last_position:
+                    raise StudioError("bad_request", "Custom chapter structure overlaps or reorders source text.")
                 prev_end = seen_ranges.get(sec_idx, 0)
                 if start < prev_end:
                     raise StudioError("bad_request", "Custom chapter structure overlaps or reorders source text.")
                 seen_ranges[sec_idx] = end
+                last_position = (sec_idx, end)
                 clean_sources.append({"section": sec_idx, "start": start, "end": end})
             clean_structure.append({"title": item_title, "sources": clean_sources})
         edited = {"exclude": sorted(set(selection.get("exclude", []))), "titles": {}, "structure": clean_structure, **({"profile": profile} if profile else {})}
@@ -182,6 +227,7 @@ def selected_job(store, ident, analysis_sha, selection):
         exclude = sorted(set(excluded))
         titles = {key: title for key, value in titles.items() if int(key) not in exclude and (title := text(value, 180))}
         edited = {"exclude": exclude, "titles": titles}
+    intended_narrator = narrator if narrator is not None else parent.get("narrator")
     if not edited.get("exclude") and not edited.get("titles") and not edited.get("structure"):
         return start_job(store, ident, analysis_sha=analysis_sha)
     selected = digest([ident, analysis_sha, edited])
@@ -197,9 +243,24 @@ def selected_job(store, ident, analysis_sha, selection):
             pass
     fields = ("sourceName", "extension", "sourceSha256", "language", "profile",
               "titleOverride", "authorOverride", "title", "author")
-    return store.insert(selected, {**{key: parent[key] for key in fields},
-                        "analysisSha256": analysis_sha, "sourceUploadId": ident, "chapterSelection": edited, "previewOnly": False},
-                        status="queued")
+    payload = {**{key: parent[key] for key in fields},
+               "analysisSha256": analysis_sha, "sourceUploadId": ident, "chapterSelection": edited, "previewOnly": False}
+    if intended_narrator:
+        payload["narrator"] = intended_narrator
+    child = store.insert(selected, payload, status="queued")
+    if intended_narrator and child.get("narrator") != intended_narrator:
+        from studio98.narrators import resolve_narrator
+        try:
+            resolved = resolve_narrator(child["language"], intended_narrator)
+        except ValueError as error:
+            raise StudioError("bad_request", str(error)) from error
+        if resolved["voice"] != child["profile"]["settings"]["voice"]:
+            raise StudioError("conflict", "Changing the underlying Voxtral voice requires a new job.")
+        with lock_book(destination):
+            child = store.change_narrator(selected, resolved["id"], start=True)
+            if child.get("pendingReset"):
+                child = complete_pending_reset(store, selected)
+    return child
 
 
 def start_job(store, ident, preview=False, analysis_sha=None):
@@ -227,7 +288,7 @@ def start_job(store, ident, preview=False, analysis_sha=None):
         return store.unpack(store.query(db, ident))
 
 
-def open_book_artifact(store, ident, kind):
+def open_book_artifact(store, ident, kind, *, expected_evidence_sha=None):
     job = store.get(ident)
     directory = store.directory(ident)
     if kind == "cover":
@@ -256,12 +317,33 @@ def open_book_artifact(store, ident, kind):
         if (job["status"] != "needs_review" or chunk not in verification.get("unresolved", [])
                 or not evidence.is_file() or sha(evidence) != verification.get("reviewEvidenceSha256")):
             raise StudioError("not_found", "The requested audio is not part of the current review.")
-        manifest = checked_manifest(directory)
-        row = manifest["chunks"][chunk - 1]
-        path, saved = checkpoint(directory, row, manifest["id"])
-        if not saved:
-            raise StudioError("artifact_conflict", "The flagged audio is missing or changed.")
-        receipt = {"filename": f"Flagged passage {chunk}.wav", "size": path.stat().st_size, "sha256": saved["sha256"]}
+        if expected_evidence_sha is not None and expected_evidence_sha != verification.get("reviewEvidenceSha256"):
+            raise StudioError("artifact_conflict", "The requested review evidence is stale.")
+        from studio98.pipeline import validate_review_evidence
+        with lock_book(directory):
+            validate_review_evidence(directory, job, expected_sha=expected_evidence_sha)
+            manifest = checked_manifest(directory)
+            row = manifest["chunks"][chunk - 1]
+            path, saved = checkpoint(directory, row, manifest["id"])
+            if not saved:
+                raise StudioError("artifact_conflict", "The flagged audio is missing or changed.")
+            postprocess_id = verification.get("postprocess", "none") or "none"
+            pp_unresolved = verification.get("postprocessUnresolved") or []
+            is_processed_review = (
+                postprocess_id != "none"
+                and (
+                    chunk in pp_unresolved
+                    or verification.get("postprocessScreen") == "needs_review"
+                    or verification.get("reviewPhase") == "processed"
+                )
+            )
+            if is_processed_review:
+                from studio98.pipeline import processed_checkpoint
+                pp_path, pp_saved = processed_checkpoint(directory, row, manifest["id"], postprocess_id, saved["sha256"])
+                if not pp_saved or not pp_path.is_file():
+                    raise StudioError("artifact_conflict", "The flagged processed audio is missing or changed.")
+                path, saved = pp_path, pp_saved
+            receipt = {"filename": f"Flagged passage {chunk}.wav", "size": path.stat().st_size, "sha256": saved["sha256"]}
     else:
         if kind != "book" or job["status"] not in {"remote_ready", "completed_verified"}:
             raise StudioError("conflict", "Only validated books can be downloaded.")
@@ -303,14 +385,8 @@ def ensure_worker(store):
 
 
 def acknowledge(store, ident, request):
-    job = store.get(ident)
-    checksum = request.get("sha256")
-    if job["status"] not in {"remote_ready", "completed_verified"} or checksum != job.get("artifact", {}).get("sha256"):
-        raise StudioError("checksum_conflict", "The delivery receipt must match the verified remote audiobook.")
-    if job["status"] != "completed_verified":
-        from studio98.pipeline import stamp
-        job = store.update(ident, "completed_verified", completedAt=stamp(), deliveredSha256=checksum)
-    return job
+    from studio98.pipeline import stamp
+    return store.acknowledge(ident, request.get("sha256"), stamp())
 
 
 def cleanup(store, ident):
@@ -359,15 +435,31 @@ def dispatch(store, request, body=None, activate=ensure_worker):
     op = request.get("op")
     ident = request.get("jobId")
     if op == "health":
-        jobs = store.list()
-        if any(j["status"] in RUNNING | {"queued"} for j in jobs):
+        trial_tx_id = os.environ.get("STUDIO98_TRIAL_TX_ID", "").strip() or None
+        store_home = store.root.parent if isinstance(getattr(store, "root", None), Path) else None
+        readiness = None
+        is_private_trial = False
+        if store_home is not None:
+            from studio98.provisioning import assess_host_readiness, inspect_local_environment, read_active_activation
+            active_act = read_active_activation(store_home)
+            if trial_tx_id and active_act and active_act.get("operationId") == trial_tx_id:
+                is_private_trial = True
+            insp = inspect_local_environment(home=store_home, trial_tx_id=trial_tx_id if is_private_trial else None)
+            readiness = insp.get("readiness") or assess_host_readiness(insp)
+        has_work = store.has_status(RUNNING | {"queued"}) or store.has_incomplete_ready()
+        has_running = store.has_status(RUNNING)
+        if has_work and not is_private_trial and (store_home is None or read_active_activation(store_home) is None):
             activate(store)
-        return {"version": BACKEND_VERSION, "protocolVersion": PROTOCOL_VERSION, "buildId": build_identifier(),
-                "gpuStatus": "Studio worker processing" if any(j["status"] in RUNNING for j in jobs)
-                else "Studio worker idle", "connected": True, "ready": True,
-                "engine": ENGINE, "capabilities": {"narrators": True, "narratorPreview": True,
-                                                   "jobNarratorPreview": True, "contentReview": True,
-                                                   "protocolVersion": PROTOCOL_VERSION}}
+        is_ready = bool(readiness["ready"]) if readiness is not None else True
+        from studio98.version import release_descriptor
+        desc = release_descriptor()
+        return {"version": desc["version"], "protocolVersion": desc["protocolVersion"], "buildId": desc["buildId"],
+                "gpuStatus": "Studio worker processing" if has_running else "Studio worker idle",
+                "connected": True, "ready": is_ready,
+                **({"readiness": readiness} if readiness is not None else {}),
+                "engine": desc["engine"], "capabilities": {"narrators": True, "narratorPreview": True,
+                                                           "jobNarratorPreview": True, "contentReview": True,
+                                                           "protocolVersion": desc["protocolVersion"]}}
     if op == "inspect-host":
         from studio98.provisioning import inspect_local_environment
         return {"version": BACKEND_VERSION, "protocolVersion": PROTOCOL_VERSION,
@@ -384,19 +476,85 @@ def dispatch(store, request, body=None, activate=ensure_worker):
                 "bad_request",
                 "Explicit user consent and license acceptance are required to install optional Voice DSP enhancements.",
             )
-        if any(j["status"] in RUNNING for j in store.list()):
-            raise StudioError(
-                "conflict",
-                "Wait for active synthesis or verification to finish before installing optional Voice DSP enhancements.",
-            )
         try:
+            if isinstance(getattr(store, "root", None), Path):
+                with lock_book(store.root / "worker"):
+                    if store.has_status(RUNNING):
+                        raise StudioError(
+                            "conflict",
+                            "Wait for active synthesis or verification to finish before installing optional Voice DSP enhancements.",
+                        )
+                    return install_voice_dsp(accept_licenses=True)
+            if store.has_status(RUNNING):
+                raise StudioError(
+                    "conflict",
+                    "Wait for active synthesis or verification to finish before installing optional Voice DSP enhancements.",
+                )
             return install_voice_dsp(accept_licenses=True)
-        except (ValueError, FileNotFoundError, RuntimeError) as error:
+        except ValueError as error:
+            if isinstance(error.__cause__, BlockingIOError):
+                raise StudioError(
+                    "conflict",
+                    "Wait for active synthesis or verification to finish before installing optional Voice DSP enhancements.",
+                ) from error
+            raise StudioError("voice_dsp_install_failed", str(error)) from error
+        except (FileNotFoundError, RuntimeError) as error:
             raise StudioError("voice_dsp_install_failed", str(error)) from error
     if op == "upload":
         result = upload(store, request, io.BytesIO(body) if isinstance(body, bytes) else body)
     elif op in {"list", "storage"}:
         return {"jobs": store.list()}
+    elif op == "pending-deliveries":
+        limit = request.get("limit", 200)
+        offset = request.get("offset", 0)
+        if type(limit) is not int or not 1 <= limit <= 200:
+            raise StudioError("bad_request", "Invalid pending deliveries limit.")
+        if type(offset) is not int or offset < 0:
+            raise StudioError("bad_request", "Invalid pending deliveries offset.")
+        batch = store.list_by_status(
+            {"remote_ready", "completed_verified"},
+            limit=limit + 1,
+            offset=offset,
+            prioritize_ready=True,
+        )
+        has_more = len(batch) > limit
+        candidates = batch[:limit]
+        page = []
+        remaining = LINE - 16384
+        for row in candidates:
+            art = row.get("artifact")
+            compact_art = (
+                {
+                    key: art[key]
+                    for key in ("filename", "size", "sha256", "durationSeconds", "chapters")
+                    if key in art
+                }
+                if isinstance(art, dict)
+                else None
+            )
+            compact = {
+                "jobId": row["jobId"],
+                "status": row["status"],
+                "updatedAt": row.get("updatedAt"),
+                "createdAt": row.get("createdAt"),
+                "intermediatesCleaned": bool(row.get("intermediatesCleaned")),
+                **({"deliveredSha256": row["deliveredSha256"]} if row.get("deliveredSha256") else {}),
+                **({"completedAt": row["completedAt"]} if row.get("completedAt") else {}),
+                **({"artifact": compact_art} if compact_art is not None else {}),
+            }
+            encoded = len(json.dumps(compact, ensure_ascii=False).encode("utf-8")) + 2
+            if encoded > remaining:
+                if not page:
+                    minimal = {"jobId": row["jobId"], "status": row["status"], "updatedAt": row.get("updatedAt")}
+                    page.append(minimal)
+                else:
+                    has_more = True
+                    break
+            else:
+                remaining -= encoded
+                page.append(compact)
+        next_offset = offset + len(page) if has_more and page else None
+        return {"jobs": page, "nextOffset": next_offset}
     elif op == "get":
         result = store.get(ident)
     elif op == "events":
@@ -413,6 +571,8 @@ def dispatch(store, request, body=None, activate=ensure_worker):
         job = store.get(ident)
         if job["status"] in RUNNING:
             raise StudioError("conflict", "Wait for the active job step to finish before changing narrator.")
+        if job["status"] in {"remote_ready", "completed_verified"}:
+            raise StudioError("conflict", "Cannot replace narrator evidence on an already verified audiobook.")
         try:
             narrator_meta = resolve_narrator(job["language"], request.get("narrator"))
         except ValueError as error:
@@ -420,18 +580,42 @@ def dispatch(store, request, body=None, activate=ensure_worker):
         if narrator_meta["voice"] != job["profile"]["settings"]["voice"]:
             raise StudioError("conflict", "Changing the underlying Voxtral voice requires a new job.")
         directory = store.directory(ident)
-        for stale in ("assembly.json", "preview.json", "verification.json"):
-            (directory / stale).unlink(missing_ok=True)
-        store.update(ident, narrator=narrator_meta["id"])
-        result = start_job(store, ident) if request.get("start") else store.get(ident)
+        with lock_book(directory):
+            result = store.change_narrator(ident, narrator_meta["id"], start=bool(request.get("start")))
+            if result.get("pendingReset"):
+                result = complete_pending_reset(store, ident)
     elif op == "accept-review":
         checksum = request.get("evidenceSha256")
         if request.get("accept") is not True or not isinstance(checksum, str) or not re.fullmatch(r"[a-f0-9]{64}", checksum):
             raise StudioError("bad_request", "Explicit review acceptance and the evidence checksum are required.")
-        result = store.accept_review(ident, checksum)
+        directory = store.directory(ident)
+        with lock_book(directory):
+            job = store.get(ident)
+            previous = job.get("reviewAcceptance")
+            ev_proof = None
+            if not (previous and previous.get("evidenceSha256") == checksum and job["status"] != "needs_review"):
+                from studio98.pipeline import validate_review_evidence
+                ev_proof = validate_review_evidence(directory, job, expected_sha=checksum)
+            result = store.accept_review(ident, checksum, verified_evidence=ev_proof)
     elif op in {"preview", "start"}:
+        requested_narrator = request.get("narrator")
+        resolved_narrator_id = None
+        if requested_narrator is not None:
+            from studio98.narrators import resolve_narrator
+            existing_job = store.get(ident)
+            try:
+                resolved = resolve_narrator(existing_job["language"], requested_narrator)
+            except ValueError as error:
+                raise StudioError("bad_request", str(error)) from error
+            resolved_narrator_id = resolved["id"]
+            existing_narrator = existing_job.get("narrator")
+            if existing_narrator and existing_narrator != resolved_narrator_id:
+                raise StudioError(
+                    "conflict",
+                    f"Job already bound to narrator '{existing_narrator}' (requested '{resolved_narrator_id}').",
+                )
         selection = request.get("chapterSelection")
-        result = (selected_job(store, ident, request.get("analysisSha256"), selection)
+        result = (selected_job(store, ident, request.get("analysisSha256"), selection, narrator=resolved_narrator_id)
                   if op == "start" and selection is not None
                   else start_job(store, ident, op == "preview", request.get("analysisSha256")))
     elif op == "analysis":
@@ -532,7 +716,22 @@ def work(store, watch=False):
         # Only the singleton owner can recover a previously interrupted claim.
         with lock_book(store.root / "worker"):
             store.recover()
+            for reset_id in store.list_pending_resets():
+                try:
+                    with lock_book(store.directory(reset_id)):
+                        complete_pending_reset(store, reset_id)
+                except ValueError as error:
+                    if not str(error).startswith("Book is in use:"):
+                        raise
             while True:
+                store_home = store.root.parent if isinstance(getattr(store, "root", None), Path) else None
+                if store_home is not None:
+                    from studio98.provisioning import read_active_activation
+                    if read_active_activation(store_home) is not None:
+                        if not watch:
+                            return
+                        time.sleep(2)
+                        continue
                 job = store.claim()
                 if not job:
                     if not watch:
@@ -579,8 +778,49 @@ def send(stream, value):
     stream.flush()
 
 
+def _wire_bounded_job(job):
+    """Trim giant optional fields only when the serialized job would exceed the 1 MiB RPC line cap."""
+    if not isinstance(job, dict) or "jobId" not in job:
+        return job
+    if len(json.dumps(job, ensure_ascii=False).encode("utf-8")) <= LINE - 8192:
+        return job
+    keep = (
+        "jobId", "status", "createdAt", "updatedAt", "completedAt", "remoteCompletedAt",
+        "deliveredSha256", "intermediatesCleaned", "cancelRequested", "title", "author",
+        "language", "narrator", "extension", "sourceName", "sourceSha256", "analysisSha256",
+        "sourceUploadId", "previewOnly", "artifact", "chapters", "progress", "error",
+        "reviewAcceptance", "preview",
+    )
+    compact = {k: job[k] for k in keep if k in job}
+    if isinstance(job.get("profile"), dict):
+        compact["profile"] = {
+            k: job["profile"][k]
+            for k in ("id", "name", "engine", "language", "quantization", "fingerprint", "version")
+            if k in job["profile"]
+        }
+    if isinstance(job.get("verification"), dict):
+        v = job["verification"]
+        compact["verification"] = {
+            k: v[k]
+            for k in (
+                "sourceComplete", "chapterStructureChecked", "waveformsChecked",
+                "asrContentScreen", "postprocess", "postprocessScreen", "reviewPhase",
+                "reviewEvidenceSha256", "audioBindingSha256", "unresolved",
+                "postprocessUnresolved", "m4bValidated",
+            )
+            if k in v
+        }
+    if len(json.dumps(compact, ensure_ascii=False).encode("utf-8")) <= LINE - 8192:
+        return compact
+    return {
+        k: compact[k]
+        for k in ("jobId", "status", "updatedAt", "completedAt", "deliveredSha256", "intermediatesCleaned", "artifact", "title", "author", "language", "profile")
+        if k in compact
+    }
+
+
 def wire_reply(result):
-    return {"job": result} if "jobId" in result and "status" in result else result
+    return {"job": _wire_bounded_job(result)} if "jobId" in result and "status" in result else result
 
 
 def rpc(store):
@@ -597,7 +837,10 @@ def rpc(store):
                 kind = request.get("artifact", "book")
                 if not isinstance(kind, str) or not re.fullmatch(r"book|preview|cover|review-[1-9][0-9]{0,8}", kind):
                     raise StudioError("bad_request", "Invalid artifact kind.")
-                response, path = open_book_artifact(store, request.get("jobId"), kind)
+                ev_sha = request.get("evidenceSha256")
+                if ev_sha is not None and (not isinstance(ev_sha, str) or not re.fullmatch(r"[a-f0-9]{64}", ev_sha)):
+                    raise StudioError("bad_request", "Invalid evidenceSha256.")
+                response, path = open_book_artifact(store, request.get("jobId"), kind, expected_evidence_sha=ev_sha)
                 with path.open("rb") as file:
                     send(binary, response)
                     shutil.copyfileobj(file, binary, 1024**2)

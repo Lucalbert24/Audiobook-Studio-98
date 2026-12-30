@@ -102,8 +102,8 @@ test('Physical Media Generator supports all four required formats', () => {
   assert.deepEqual(ids.sort(), ['cassette', 'compact-disc', 'jewel-case', 'minidisc']);
 });
 
-test('Dream Mode includes all five contemplative scenes', () => {
-  assert.equal(DREAM_SCENES.length, 5);
+test('Dream Mode includes all sixteen approved contemplative scenes', () => {
+  assert.equal(DREAM_SCENES.length, 16);
 });
 
 test('All curated offline Easter eggs and sub-pages render cleanly', () => {

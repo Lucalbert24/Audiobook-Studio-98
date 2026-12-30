@@ -1,0 +1,62 @@
+# Dependencies & virtual environments
+node_modules/
+.venv/
+venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Build & compiled artifacts
+dist/
+build/
+out/
+target/
+controller-python/
+*.dmg
+*.pkg
+.next/
+.nuxt/
+*.o
+*.so
+*.dylib
+
+# Large lockfiles (waste thousands of tokens)
+package-lock.json
+yarn.lock
+pnpm-lock.yaml
+poetry.lock
+Cargo.lock
+uv.lock
+
+# Media, models, binaries (e.g. TTS audio, video, archives)
+benchmarks/private/
+*.mp3
+*.wav
+*.m4a
+*.m4b
+*.flac
+*.mp4
+*.mov
+*.png
+*.jpg
+*.jpeg
+*.webp
+*.pdf
+*.zip
+*.tar.gz
+*.gguf
+*.safetensors
+*.bin
+
+# Secrets & OS files
+.env
+.env.*
+*.pem
+*.key
+*.crt
+*.ovpn
+*.conf.secret
+.DS_Store
+.git/

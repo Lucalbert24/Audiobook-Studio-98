@@ -1,0 +1,5 @@
+# Exclude internal research harnesses, datasets, agent playbooks, and session logs from public release source archives
+research/ export-ignore
+.agents/ export-ignore
+AGENTS.md export-ignore
+docs/PROJECT_STATE.md export-ignore

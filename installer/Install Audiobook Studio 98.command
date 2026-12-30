@@ -19,7 +19,7 @@ if [[ ! -d "$source" || -L "$source" ]]; then
   exit 1
 fi
 
-new_ver="$(/usr/libexec/PlistBuddy -c 'Print :StudioReleaseVersion' "$source/Contents/Info.plist" 2>/dev/null || echo '1.0.0-beta.1')"
+new_ver="$(/usr/libexec/PlistBuddy -c 'Print :StudioReleaseVersion' "$source/Contents/Info.plist" 2>/dev/null || echo '1.0.0-beta.2')"
 
 if [[ -z "${STUDIO98_NONINTERACTIVE:-}" ]]; then
   printf '%s\n' \

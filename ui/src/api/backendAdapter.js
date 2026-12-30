@@ -7,12 +7,14 @@
  * - Exposes the authoritative 12-state host lifecycle and resumable local/remote provisioning APIs.
  */
 
-import { FRONTEND_BUILD_ID } from '../buildInfo.js';
+import {
+  FRONTEND_BUILD_ID,
+  FRONTEND_VERSION as RELEASE_VERSION,
+  PROTOCOL_VERSION,
+  VOXTRAL_ENGINE_ID,
+} from '../buildInfo.js';
 
-export const RELEASE_VERSION = '1.0.0-beta.1';
-export const PROTOCOL_VERSION = 19;
-export const VOXTRAL_ENGINE_ID = 'voxtral-tts-mlx';
-export { FRONTEND_BUILD_ID };
+export { FRONTEND_BUILD_ID, RELEASE_VERSION, PROTOCOL_VERSION, VOXTRAL_ENGINE_ID };
 
 export const NARRATION_PROFILES = {
   it: {
@@ -110,8 +112,12 @@ export function evaluateBackendCompatibility(healthData) {
     /(?:^|\/)(?:Projects|Developer|Repos|git|src)\/Audiobook-Studio-98(?:\/|$)/.test(remoteRepo)
   );
   const hasNarrators = Boolean(caps.narrators && caps.narratorPreview);
-  const explicitLegacy = healthData?.legacyBackend === true || healthData?.backendCompatible === false;
   const protoOk = caps.protocolVersion == null || Number(caps.protocolVersion) >= PROTOCOL_VERSION;
+  const explicitLegacy = healthData?.legacyBackend === true || healthData?.backendCompatible === false;
+  const brokerApproved = healthData?.backendCompatible === true && !legacyRepo && !unmanagedDevRepo && hasNarrators && protoOk;
+  if (brokerApproved && !explicitLegacy) {
+    return { compatible: true, updateRequired: false, reason: null };
+  }
   const versionMismatch = Boolean(version && version !== RELEASE_VERSION && caps.protocolVersion != null && Number(caps.protocolVersion) < PROTOCOL_VERSION)
     || Boolean(version && /^1\.0\.0-rc[0-9]+(?:\.|$)/.test(version));
 
@@ -151,6 +157,12 @@ export class BackendClient {
     this.apiBase = getApiBase();
     this._activeEventSource = null;
     this.activeJobId = null;
+    this.activeHostId = null;
+    this.currentOperation = null;
+    this._opSerial = 0;
+    this._startInFlight = false;
+    this._pendingCancel = null;
+    this._preferenceWriteChain = Promise.resolve();
   }
 
   async _jsonRequest(path, options = {}) {
@@ -301,7 +313,7 @@ export class BackendClient {
     const { jobs, error } = await this.fetchJobs();
     if (error) return { items: [], error };
     const items = jobs
-      .filter((j) => j.status === 'completed_verified' || j.delivery?.verified)
+      .filter((j) => j.status === 'completed_verified' && Boolean(j.delivery?.verified || j.result?.verified))
       .map((j) => ({
         id: j.jobId,
         title: j.title || j.analysis?.title || j.jobId,
@@ -342,7 +354,8 @@ export class BackendClient {
       return { ok: false, message: 'Connect to the local Studio 98 controller to access verified audiobooks.' };
     }
     if (action === 'download') {
-      const url = `${this.apiBase}/api/v1/jobs/${encodeURIComponent(book.id)}/artifact`;
+      const hostQuery = book.hostId ? `?hostId=${encodeURIComponent(book.hostId)}` : '';
+      const url = `${this.apiBase}/api/v1/jobs/${encodeURIComponent(book.id)}/artifact${hostQuery}`;
       window.open(url, '_blank', 'noopener');
       return { ok: true, message: `Downloading verified M4B artifact for ${book.title}.` };
     }
@@ -394,16 +407,22 @@ export class BackendClient {
     }
   }
 
-  async saveUiPreferences(payload) {
-    if (!this.apiBase) return null;
-    try {
-      return await this._jsonRequest('/api/v1/ui-preferences', {
-        method: 'POST',
-        body: JSON.stringify(payload || {}),
-      });
-    } catch {
-      return null;
-    }
+  saveUiPreferences(payload) {
+    if (!this.apiBase) return Promise.resolve(null);
+    const body = JSON.stringify(payload || {});
+    const run = async () => {
+      try {
+        return await this._jsonRequest('/api/v1/ui-preferences', {
+          method: 'POST',
+          body,
+        });
+      } catch {
+        return null;
+      }
+    };
+    const next = this._preferenceWriteChain.then(run, run);
+    this._preferenceWriteChain = next.then(() => undefined, () => undefined);
+    return next;
   }
 
   async fetchHosts() {
@@ -527,59 +546,262 @@ export class BackendClient {
     }
   }
 
-  startJob(jobConfig, callbacks) {
-    this.cancelActiveJob();
+  beginOperation({ hostId = null, jobId = null, uploadId = null } = {}) {
+    this.disconnectStream();
+    const op = {
+      id: ++this._opSerial,
+      hostId: hostId || null,
+      jobId: jobId || null,
+      uploadId: uploadId || null,
+      phase: jobId ? 'running' : 'starting',
+      terminal: false,
+      detached: false,
+      stream: null,
+      cancelIntent: null,
+      cancelFlight: null,
+      cancelDeferred: null,
+      callbacks: null,
+    };
+    this.currentOperation = op;
+    this.activeJobId = op.jobId;
+    this.activeHostId = op.hostId;
+    return op;
+  }
+
+  _settlePendingCancel(op, outcome) {
+    if (op?.cancelDeferred) {
+      const resolve = op.cancelDeferred.resolve;
+      op.cancelDeferred = null;
+      resolve(outcome);
+    }
+  }
+
+  _clearActiveIfOwns(op) {
+    if (this.currentOperation === op) {
+      this._activeEventSource = null;
+      this.activeJobId = null;
+      this.activeHostId = null;
+    }
+  }
+
+  startJob(jobConfig, callbacks, { operation = null } = {}) {
     if (!this.apiBase) {
       callbacks.onError(new Error('Connect to a Ready processing host before starting conversion.'));
       return;
     }
-    return this._startRemoteJob(jobConfig, callbacks);
+    const op = (operation && this.currentOperation === operation)
+      ? operation
+      : this.beginOperation({ hostId: jobConfig?.hostId || null, uploadId: jobConfig?.uploadId || null });
+    return this._startRemoteJob(jobConfig, callbacks, { operation: op });
   }
 
-  disconnectStream() {
+  disconnectStream(expectedOp = null) {
+    const op = expectedOp || this.currentOperation;
+    if (expectedOp && this.currentOperation !== expectedOp) {
+      if (expectedOp.stream) {
+        expectedOp.stream.close();
+        expectedOp.stream = null;
+      }
+      expectedOp.detached = true;
+      this._settlePendingCancel(expectedOp, { status: 'detached' });
+      return;
+    }
+    this._sessionGeneration = (this._sessionGeneration || 0) + 1;
+    if (op) {
+      op.detached = true;
+      if (op.stream) {
+        op.stream.close();
+        op.stream = null;
+      }
+      this._settlePendingCancel(op, { status: 'detached' });
+    }
     if (this._activeEventSource) {
       this._activeEventSource.close();
       this._activeEventSource = null;
     }
-  }
-
-  async cancelActiveJob() {
-    const jobId = this.activeJobId;
-    this.disconnectStream();
     this.activeJobId = null;
-    if (this.apiBase && jobId) {
-      try {
-        await this._jsonRequest(`/api/v1/jobs/${encodeURIComponent(jobId)}/cancel`, { method: 'POST' });
-      } catch {
-        // Best-effort cancellation receipt
-      }
-    }
+    this.activeHostId = null;
+    this.currentOperation = null;
   }
 
-  attachToRemoteJob(jobId, callbacks) {
-    this.disconnectStream();
+  _replyMatchesOperation(op, reply) {
+    if (!reply || typeof reply !== 'object') return false;
+    if (reply.jobId != null && op.jobId != null && String(reply.jobId) !== String(op.jobId)) {
+      return false;
+    }
+    if (reply.hostId != null && op.hostId != null && String(reply.hostId) !== String(op.hostId)) {
+      return false;
+    }
+    return true;
+  }
+
+  _applyCancelStatus(op, receipt) {
+    if (this.currentOperation !== op || op.detached || op.terminal) {
+      return { status: 'stale' };
+    }
+    const status = String(receipt?.status || '');
+    if (ACTIVE_JOB_STATUSES.has(status)) {
+      if (!op.stream && op.callbacks) {
+        this.attachToRemoteJob(op.jobId, op.callbacks, { hostId: op.hostId, operation: op });
+      }
+      const outcomeStatus = receipt?.cancelRequested === true ? 'cancel_requested' : 'active';
+      this._settlePendingCancel(op, { status: outcomeStatus, receipt });
+      return receipt;
+    }
+    if (status === 'cancelled') {
+      op.terminal = true;
+      if (op.stream) {
+        op.stream.close();
+        op.stream = null;
+      }
+      this._clearActiveIfOwns(op);
+      this._settlePendingCancel(op, { status: 'cancelled', receipt });
+      return receipt;
+    }
+    if (status === 'needs_review' || status === 'review_required' || status === 'failed' || status === 'completed_verified') {
+      op.terminal = true;
+      if (op.stream) {
+        op.stream.close();
+        op.stream = null;
+      }
+      this._clearActiveIfOwns(op);
+      this._settlePendingCancel(op, { status, receipt });
+      return receipt;
+    }
+    return null;
+  }
+
+  async _reconcileScopedJob(op) {
+    if (this.currentOperation !== op || op.detached || op.terminal) {
+      return { status: 'stale' };
+    }
+    const query = op.hostId ? `?hostId=${encodeURIComponent(op.hostId)}` : '';
+    try {
+      const snapshot = await this._jsonRequest(`/api/v1/jobs/${encodeURIComponent(op.jobId)}${query}`, { method: 'GET' });
+      if (this.currentOperation !== op || op.detached || op.terminal) {
+        return { status: 'stale' };
+      }
+      if (this._replyMatchesOperation(op, snapshot)) {
+        const applied = this._applyCancelStatus(op, snapshot);
+        if (applied) return applied;
+      }
+    } catch {
+      // Fall through to retain active monitor on reconciliation failure.
+    }
+    if (this.currentOperation !== op || op.detached || op.terminal) {
+      return { status: 'stale' };
+    }
+    if (!op.stream && op.callbacks) {
+      this.attachToRemoteJob(op.jobId, op.callbacks, { hostId: op.hostId, operation: op });
+    }
+    this._settlePendingCancel(op, { status: 'ambiguous' });
+    return { status: 'ambiguous' };
+  }
+
+  async _postCancel(op, { hostId } = {}) {
+    if (this.currentOperation !== op || op.detached || op.terminal) {
+      return { status: 'stale' };
+    }
+    if (op.cancelFlight) {
+      return op.cancelFlight;
+    }
+    const jobId = op.jobId;
+    const targetHostId = hostId || op.hostId || null;
+    if (!this.apiBase) {
+      throw new Error('Local Audiobook Studio 98 controller is not connected.');
+    }
+    const query = targetHostId ? `?hostId=${encodeURIComponent(targetHostId)}` : '';
+    const flight = this._jsonRequest(`/api/v1/jobs/${encodeURIComponent(jobId)}/cancel${query}`, { method: 'POST' })
+      .then((receipt) => {
+        if (this.currentOperation !== op || op.detached || op.terminal) {
+          return { status: 'stale' };
+        }
+        if (!this._replyMatchesOperation(op, receipt)) {
+          return this._reconcileScopedJob(op);
+        }
+        const applied = this._applyCancelStatus(op, receipt);
+        if (applied) {
+          return applied;
+        }
+        return this._reconcileScopedJob(op);
+      })
+      .finally(() => {
+        op.cancelFlight = null;
+      });
+    op.cancelFlight = flight;
+    return flight;
+  }
+
+  async cancelActiveJob({ hostId } = {}) {
+    if (!this.currentOperation && this.activeJobId) {
+      const adopted = this.beginOperation({ hostId: hostId || this.activeHostId || null, jobId: this.activeJobId });
+      adopted.phase = 'running';
+    }
+    const op = this.currentOperation;
+    if (!op) {
+      this.disconnectStream();
+      return null;
+    }
+    const targetHostId = hostId || op.hostId || null;
+    if (!op.jobId) {
+      if (!op.cancelIntent) {
+        let resolveFn;
+        const promise = new Promise((resolve) => { resolveFn = resolve; });
+        op.cancelDeferred = { promise, resolve: resolveFn };
+        op.cancelIntent = { hostId: targetHostId };
+      }
+      return { status: 'cancel_pending', completion: op.cancelDeferred.promise };
+    }
+    return this._postCancel(op, { hostId: targetHostId });
+  }
+
+  attachToRemoteJob(jobId, callbacks, { hostId = null, operation = null } = {}) {
+    let op;
+    if (operation && this.currentOperation === operation && !operation.detached && !operation.terminal) {
+      op = operation;
+      if (op.stream) {
+        op.stream.close();
+        op.stream = null;
+      }
+      op.jobId = jobId;
+      op.hostId = hostId || op.hostId || null;
+      op.phase = 'running';
+    } else {
+      op = this.beginOperation({ jobId, hostId });
+    }
+    op.callbacks = callbacks;
     this.activeJobId = jobId;
-    const es = new EventSource(`${this.apiBase}/api/v1/jobs/${encodeURIComponent(jobId)}/events`);
+    this.activeHostId = op.hostId;
+    const query = op.hostId ? `?hostId=${encodeURIComponent(op.hostId)}` : '';
+    const es = new EventSource(`${this.apiBase}/api/v1/jobs/${encodeURIComponent(jobId)}/events${query}`);
+    op.stream = es;
     this._activeEventSource = es;
 
     es.onmessage = (ev) => {
+      if (this.currentOperation !== op || op.detached || op.terminal || op.stream !== es) return;
       try {
         const payload = JSON.parse(ev.data);
         if (payload.type === 'progress') callbacks.onProgress(payload);
         else if (payload.type === 'log') callbacks.onLog(payload.line);
         else if (payload.type === 'complete') {
+          op.terminal = true;
           es.close();
-          this._activeEventSource = null;
-          this.activeJobId = null;
+          op.stream = null;
+          this._clearActiveIfOwns(op);
+          this._settlePendingCancel(op, { status: 'complete', result: payload.result });
           callbacks.onComplete(payload.result);
         } else if (payload.type === 'error') {
+          op.terminal = true;
           es.close();
-          this._activeEventSource = null;
-          this.activeJobId = null;
+          op.stream = null;
+          this._clearActiveIfOwns(op);
           const error = new Error(payload.message || 'Conversion stopped');
           error.jobId = jobId;
+          error.hostId = op.hostId;
+          error.status = payload.status;
           error.diagnostics = payload.diagnostics;
           error.verification = payload.verification;
+          this._settlePendingCancel(op, { status: payload.status || 'error', error });
           callbacks.onError(error);
         }
       } catch (parseErr) {
@@ -588,8 +810,10 @@ export class BackendClient {
     };
 
     es.onerror = () => {
+      if (this.currentOperation !== op || op.detached || op.terminal || op.stream !== es) return;
       callbacks.onLog('[WARN] Connection to processing host interrupted; waiting to reconnect...');
     };
+    return op;
   }
 
   async analysisRequest(path, options = {}) {
@@ -605,17 +829,20 @@ export class BackendClient {
     if (hostId) form.append('hostId', hostId);
     if (title) form.append('title', title);
     if (author) form.append('author', author);
-    const { jobId } = await this.analysisRequest('/uploads', { method: 'POST', body: form, signal });
-    return this.fetchBookAnalysis(jobId, signal);
+    const { jobId, hostId: boundHostId } = await this.analysisRequest('/uploads', { method: 'POST', body: form, signal });
+    const resolvedHostId = boundHostId || hostId || null;
+    const staged = await this.fetchBookAnalysis(jobId, signal, { hostId: resolvedHostId });
+    return resolvedHostId ? { ...staged, hostId: resolvedHostId } : staged;
   }
 
-  async fetchBookAnalysis(jobId, signal) {
+  async fetchBookAnalysis(jobId, signal, { hostId = null } = {}) {
     const jobPath = `/jobs/${encodeURIComponent(jobId)}`;
+    const hostSuffix = hostId ? `?hostId=${encodeURIComponent(hostId)}` : '';
     const path = `${jobPath}/analysis`;
     let result;
     for (let attempt = 0; ; attempt += 1) {
       try {
-        result = await this.analysisRequest(path, { signal });
+        result = await this.analysisRequest(`${path}${hostSuffix}`, { signal });
         break;
       } catch (error) {
         if (error.code !== 'analysis_pending' || attempt >= 120) throw error;
@@ -634,7 +861,8 @@ export class BackendClient {
       if (!Number.isSafeInteger(count) || count < 0) throw new Error('Incomplete chapter analysis response.');
       const rows = [];
       while (rows.length < count) {
-        const page = await this.analysisRequest(`${path}?field=${field}&offset=${rows.length}`, { signal });
+        const hostAmp = hostId ? `&hostId=${encodeURIComponent(hostId)}` : '';
+        const page = await this.analysisRequest(`${path}?field=${field}&offset=${rows.length}${hostAmp}`, { signal });
         const items = page.analysis?.[field];
         if (
           page.metadata?.analysisSha256 !== metadata.analysisSha256 ||
@@ -652,27 +880,65 @@ export class BackendClient {
       }
       analysis[field] = rows;
     }
-    return { jobId, metadata, analysis, coverUrl: metadata.embeddedCover ? `${this.apiBase}/api/v1${jobPath}/cover` : null };
+    const coverQuery = hostId ? `?hostId=${encodeURIComponent(hostId)}` : '';
+    return { jobId, ...(hostId ? { hostId } : {}), metadata, analysis, coverUrl: metadata.embeddedCover ? `${this.apiBase}/api/v1${jobPath}/cover${coverQuery}` : null };
   }
 
-  async fetchSectionText(jobId, sectionIndex, signal) {
-    return this.analysisRequest(`/jobs/${encodeURIComponent(jobId)}/section-text?section=${encodeURIComponent(sectionIndex)}`, { signal });
+  async fetchSectionText(jobId, sectionIndex, signal, { hostId = null } = {}) {
+    const hostAmp = hostId ? `&hostId=${encodeURIComponent(hostId)}` : '';
+    return this.analysisRequest(`/jobs/${encodeURIComponent(jobId)}/section-text?section=${encodeURIComponent(sectionIndex)}${hostAmp}`, { signal });
   }
 
-  async _startRemoteJob(jobConfig, callbacks) {
+  async _startRemoteJob(jobConfig, callbacks, { operation = null } = {}) {
+    const op = (operation && this.currentOperation === operation)
+      ? operation
+      : this.beginOperation({ hostId: jobConfig?.hostId || null, uploadId: jobConfig?.uploadId || null });
+    op.callbacks = callbacks;
     try {
-      const { uploadId, analysisSha256, chapterSelection } = jobConfig;
+      const { uploadId, analysisSha256, chapterSelection, hostId, narrator } = jobConfig;
       if (!uploadId || !analysisSha256) throw new Error('Analyze the book before starting conversion.');
-      const { jobId, sourceUploadId } = await this.analysisRequest('/jobs', {
+      const payload = { uploadId, analysisSha256, chapterSelection };
+      if (hostId) payload.hostId = hostId;
+      if (narrator) payload.narrator = narrator;
+      const { jobId, sourceUploadId, hostId: boundHostId } = await this.analysisRequest('/jobs', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ uploadId, analysisSha256, chapterSelection }),
+        body: JSON.stringify(payload),
       });
+      if (this.currentOperation !== op || op.detached || op.terminal) {
+        return;
+      }
       if (jobId !== uploadId && (sourceUploadId !== uploadId || !/^[a-f0-9]{64}$/.test(jobId))) {
         throw new Error('The backend returned a different job from the analyzed upload.');
       }
-      this.attachToRemoteJob(jobId, callbacks);
+      const resolvedHostId = boundHostId || hostId || null;
+      op.jobId = jobId;
+      op.hostId = resolvedHostId;
+      this.activeJobId = jobId;
+      this.activeHostId = resolvedHostId;
+
+      if (op.cancelIntent) {
+        const cancelHost = op.cancelIntent.hostId || resolvedHostId || null;
+        op.cancelIntent = null;
+        try {
+          await this._postCancel(op, { hostId: cancelHost });
+        } catch (cancelErr) {
+          if (this.currentOperation !== op || op.detached || op.terminal) return;
+          this.attachToRemoteJob(jobId, callbacks, { hostId: resolvedHostId, operation: op });
+          cancelErr.jobId = jobId;
+          cancelErr.hostId = resolvedHostId;
+          cancelErr.cancelFailed = true;
+          this._settlePendingCancel(op, { status: 'cancel_failed', error: cancelErr });
+          callbacks.onError(cancelErr);
+        }
+        return;
+      }
+      this.attachToRemoteJob(jobId, callbacks, { hostId: resolvedHostId, operation: op });
     } catch (err) {
+      if (this.currentOperation !== op || op.detached || op.terminal) return;
+      op.terminal = true;
+      this._clearActiveIfOwns(op);
+      this._settlePendingCancel(op, { status: 'start_failed', error: err });
       callbacks.onError(err);
     }
   }

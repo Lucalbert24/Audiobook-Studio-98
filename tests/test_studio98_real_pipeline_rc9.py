@@ -3,6 +3,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 import numpy as np
 
@@ -36,19 +37,21 @@ class RealPipelineRc9Test(unittest.TestCase):
             # Verify compiler + non-speech integration inside make_plan
             spoken_all = " ".join(r.get("spoken_text", r["text"]) for r in plan)
             self.assertIn("si apre ancora", spoken_all)
-            self.assertIn("volume 2, pagine da 10 a 14", spoken_all)
+            self.assertIn("volume due, pagine da dieci a quattordici", spoken_all)
             self.assertIn("secolo ventesimo", spoken_all)
-            self.assertIn("15 chilometri", spoken_all)
+            self.assertIn("quindici chilometri", spoken_all)
             self.assertTrue(any(r.get("non_speech", {}).get("action") == "silence" for r in plan))
 
             store = Store(root / "jobs")
             raw_bytes = raw_text.encode("utf-8")
-            uploaded = dispatch(
-                store,
-                {"op": "upload", "name": "test_book.txt", "language": "it", "author": "Test", "size": len(raw_bytes), "start": True},
-                raw_bytes,
-                activate=lambda _: None,
-            )
+            ready = {"ready": True, "state": "ready", "conversionEnabled": True, "selectedQuantization": "6bit", "lowMemoryProfile": False, "dependenciesReady": True, "selectedWeightsReady": True, "missingComponents": []}
+            with mock.patch("studio98.provisioning.assess_host_readiness", return_value=ready):
+                uploaded = dispatch(
+                    store,
+                    {"op": "upload", "name": "test_book.txt", "language": "it", "author": "Test", "size": len(raw_bytes), "start": True},
+                    raw_bytes,
+                    activate=lambda _: None,
+                )
             ident = uploaded["jobId"]
 
             def fake_synth(_store, _ident, directory, manifest, preview_only):

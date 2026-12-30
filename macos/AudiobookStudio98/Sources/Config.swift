@@ -6,7 +6,7 @@ struct StudioConfig: Codable {
     static let defaultConfig = StudioConfig()
 
     static var releaseVersion: String {
-        (Bundle.main.infoDictionary?["StudioReleaseVersion"] as? String) ?? "1.0.0-beta.1"
+        (Bundle.main.infoDictionary?["StudioReleaseVersion"] as? String) ?? "1.0.0-beta.3"
     }
 
     static var buildIdentifier: String {

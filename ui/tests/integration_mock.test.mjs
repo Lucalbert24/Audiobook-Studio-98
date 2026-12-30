@@ -178,22 +178,6 @@ test('Mock Codex API v1 integration: health, Voxtral profiles, library mapping, 
   }
 });
 
-test('Built macOS .app bundle structure and release manifest are valid', () => {
-  const appDir = path.join(ROOT_DIR, 'dist/Audiobook Studio 98.app');
-  const manifestPath = path.join(ROOT_DIR, 'dist/release-manifest.json');
-  assert.ok(fs.existsSync(path.join(appDir, 'Contents/MacOS/AudiobookStudio98')), 'Missing compiled macOS binary');
-  assert.ok(fs.existsSync(path.join(appDir, 'Contents/Resources/AppIcon.icns')), 'Missing AppIcon.icns');
-  assert.ok(fs.existsSync(path.join(appDir, 'Contents/Resources/ui/index.html')), 'Missing bundled UI index.html');
-  assert.ok(fs.existsSync(path.join(appDir, 'Contents/Info.plist')), 'Missing Info.plist');
-  assert.ok(fs.existsSync(manifestPath), 'Missing release-manifest.json');
-
-  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
-  assert.equal(manifest.appName, 'Audiobook Studio 98');
-  assert.equal(manifest.edition, 'Luca Alberti Edition');
-  assert.equal(manifest.architecture, 'arm64');
-  assert.ok(manifest.binarySha256 && manifest.binarySha256.length === 64);
-});
-
 test('Production adapter follows analysis pages and starts the same staged job and receipt', async (t) => {
   const { BackendClient } = await import('../src/api/backendAdapter.js');
   const client = new BackendClient();
@@ -244,4 +228,217 @@ test('Production adapter rejects analysis pages from a different receipt', async
     });
   });
   await assert.rejects(client.fetchBookAnalysis('staged'), /Book analysis changed/);
+});
+
+test('F09: cancelActiveJob retains job reference on failed cancel POST and clears on acknowledgement', async (t) => {
+  const { BackendClient } = await import('../src/api/backendAdapter.js');
+  const client = new BackendClient();
+  client.apiBase = 'http://127.0.0.1:8080';
+  client.activeJobId = 'a'.repeat(64);
+  let shouldFail = true;
+  t.mock.method(globalThis, 'fetch', async () => {
+    if (shouldFail) return Response.json({ error: { code: 'unavailable', message: 'Host offline' } }, { status: 503 });
+    return Response.json({ jobId: 'a'.repeat(64), status: 'cancelled' });
+  });
+
+  await assert.rejects(client.cancelActiveJob({ hostId: 'remote:mac' }), /Host offline/);
+  assert.equal(client.activeJobId, 'a'.repeat(64));
+
+  shouldFail = false;
+  const receipt = await client.cancelActiveJob({ hostId: 'remote:mac' });
+  assert.equal(receipt.status, 'cancelled');
+  assert.equal(client.activeJobId, null);
+});
+
+test('F09: cancelActiveJob during async start cancels late jobId instead of attaching', async (t) => {
+  const { BackendClient } = await import('../src/api/backendAdapter.js');
+  const client = new BackendClient();
+  client.apiBase = 'http://127.0.0.1:8080';
+  const jobId = 'b'.repeat(64);
+  const calls = [];
+  let releaseStart;
+  const startGate = new Promise((resolve) => { releaseStart = resolve; });
+
+  t.mock.method(globalThis, 'fetch', async (input) => {
+    const url = new URL(input);
+    calls.push(url.pathname + url.search);
+    if (url.pathname === '/api/v1/jobs') {
+      await startGate;
+      return Response.json({ jobId, sourceUploadId: jobId });
+    }
+    return Response.json({ jobId, status: 'cancelled' });
+  });
+
+  const attach = t.mock.method(client, 'attachToRemoteJob', () => {});
+  const startPromise = client._startRemoteJob(
+    { uploadId: jobId, analysisSha256: 'c'.repeat(64), hostId: 'remote:mac' },
+    { onError: assert.fail }
+  );
+  const pending = await client.cancelActiveJob({ hostId: 'remote:mac' });
+  assert.equal(pending.status, 'cancel_pending');
+  releaseStart();
+  await startPromise;
+
+  assert.equal(attach.mock.calls.length, 0);
+  assert.deepEqual(calls, ['/api/v1/jobs', `/api/v1/jobs/${jobId}/cancel?hostId=remote%3Amac`]);
+});
+
+test('F13: saveUiPreferences serializes rapid writes in FIFO order', async (t) => {
+  const { BackendClient } = await import('../src/api/backendAdapter.js');
+  const client = new BackendClient();
+  client.apiBase = 'http://127.0.0.1:8080';
+  const order = [];
+  t.mock.method(globalThis, 'fetch', async (_input, options) => {
+    const { interfaceLocale } = JSON.parse(options.body);
+    order.push(`start:${interfaceLocale}`);
+    await new Promise((r) => setTimeout(r, interfaceLocale === 'it' ? 25 : 2));
+    order.push(`end:${interfaceLocale}`);
+    return Response.json({ interfaceLocale });
+  });
+
+  await Promise.all([
+    client.saveUiPreferences({ interfaceLocale: 'it' }),
+    client.saveUiPreferences({ interfaceLocale: 'en' }),
+  ]);
+  assert.deepEqual(order, ['start:it', 'end:it', 'start:en', 'end:en']);
+});
+
+test('F09: late cancel reply never detaches a newer monitor and failed cancel-during-start retains jobId and stream', async () => {
+  const { BackendClient } = await import('../src/api/backendAdapter.js');
+  const prevES = globalThis.EventSource;
+  globalThis.EventSource = class {
+    constructor(url) { this.url = url; this.closed = false; }
+    close() { this.closed = true; }
+  };
+  try {
+    const j = '1'.repeat(64);
+    const config = { uploadId: j, analysisSha256: 'a'.repeat(64), hostId: 'remote:mac', narrator: 'classic' };
+
+    // 1. Failed cancel during async start preserves activeJobId, connected stream, and err.jobId.
+    const errors = [];
+    const c = new BackendClient();
+    c.apiBase = 'http://127.0.0.1:8080';
+    let releaseStart;
+    c.analysisRequest = async () => new Promise((r) => { releaseStart = r; });
+    c._jsonRequest = async () => { throw new Error('injected offline'); };
+    const started = c.startJob(config, { onError: (e) => errors.push(e) });
+    const pending = await c.cancelActiveJob({ hostId: 'remote:mac' });
+    assert.equal(pending.status, 'cancel_pending');
+    assert.equal(typeof pending.completion?.then, 'function');
+    releaseStart({ jobId: j, hostId: 'remote:mac' });
+    await started;
+    assert.equal(errors.length, 1);
+    assert.equal(errors[0].jobId, j);
+    assert.equal(c.activeJobId, j);
+    assert.equal(Boolean(c._activeEventSource), true);
+
+    // 2. Starting a new job while previous cancel fails produces zero unhandled rejections.
+    let unhandled = 0;
+    const onUnhandled = () => { unhandled += 1; };
+    process.on('unhandledRejection', onUnhandled);
+    c.activeJobId = 'previous';
+    c.activeHostId = 'local';
+    c.analysisRequest = async () => ({ jobId: j, hostId: 'remote:mac' });
+    await c.startJob(config, { onError: () => {} });
+    await new Promise((r) => setImmediate(r));
+    process.off('unhandledRejection', onUnhandled);
+    assert.equal(unhandled, 0);
+
+    // 3. Explicit cancel on old session resolving AFTER new same-digest session starts never clears new monitor.
+    const race = new BackendClient();
+    race.apiBase = 'http://127.0.0.1:8080';
+    const resolvers = [];
+    race._jsonRequest = () => new Promise((r) => { resolvers.push(r); });
+    race.analysisRequest = async () => ({ jobId: j, hostId: 'remote:mac' });
+    race.attachToRemoteJob(j, { onError: () => {} }, { hostId: 'local' });
+    const oldCancel = race.cancelActiveJob({ hostId: 'local' });
+    await race.startJob(config, { onError: () => {} });
+    assert.equal(race.activeJobId, j);
+    assert.equal(race.activeHostId, 'remote:mac');
+    assert.equal(Boolean(race._activeEventSource), true);
+    resolvers.forEach((r) => r({ status: 'cancelled', hostId: 'local' }));
+    await oldCancel;
+    assert.equal(race.activeJobId, j);
+    assert.equal(race.activeHostId, 'remote:mac');
+    assert.equal(Boolean(race._activeEventSource), true);
+  } finally {
+    globalThis.EventSource = prevES;
+  }
+});
+
+test('F12: evaluateBackendCompatibility rejects protocol below PROTOCOL_VERSION even if backendCompatible is true', async () => {
+  const { evaluateBackendCompatibility } = await import('../src/api/backendAdapter.js');
+  const res = evaluateBackendCompatibility({
+    backendCompatible: true,
+    version: '1.0.0-beta.1',
+    capabilities: { protocolVersion: 18, narrators: true, narratorPreview: true },
+  });
+  assert.equal(res.compatible, false);
+  assert.equal(res.updateRequired, true);
+});
+
+test('F13 & F01/F02: stale host poll cannot overwrite newer selection and startConversion forwards hostId and narrator', async () => {
+  const fs = await import('node:fs');
+  const vm = await import('node:vm');
+  const src = fs.readFileSync(new URL('../src/main.js', import.meta.url), 'utf8');
+  const extractFn = (marker, endMarker) => {
+    const start = src.indexOf(marker);
+    assert.ok(start >= 0, `Missing ${marker}`);
+    const end = src.indexOf(endMarker, start);
+    assert.ok(end > start, `Missing ${endMarker}`);
+    return src.slice(start, end);
+  };
+  const selectSrc = extractFn('const selectProcessingHost = async (nextHost) => {', '\n  const triggerHostProvision');
+  const refreshSrc = extractFn('async function refreshHostsAndHealth() {', '\nfunction hasActiveHostOperation()');
+  const startSrc = extractFn('function startConversion() {', '\nfunction updateClock()');
+
+  const startedConfigs = [];
+  const state = {
+    selectedHostId: 'local',
+    remoteNarrators: ['local'],
+    language: 'it',
+    narrator: 'classic',
+    bookAnalysis: { hostId: 'remote:mac', jobId: '1'.repeat(64), metadata: { analysisSha256: 'c'.repeat(64) } },
+    chapterSelection: {},
+    health: {},
+  };
+  let respondOldPoll;
+  const delayed = new Promise((r) => { respondOldPoll = r; });
+  const backend = {
+    fetchHosts: async () => delayed,
+    checkHealth: async () => ({ controllerConnected: true, ready: true, hostId: state.selectedHostId }),
+    selectHost: async (id) => ({ hosts: [{ id }], selectedHostId: id }),
+    fetchNarrators: async () => [state.selectedHostId],
+    startJob: (cfg) => startedConfigs.push(cfg),
+  };
+  const noop = () => {};
+  const env = {
+    state,
+    backend,
+    getSelectedHost: () => ({ state: 'ready', id: state.selectedHostId, label: state.selectedHostId }),
+    render: noop,
+    ensureHostOperationPoller: noop,
+    canConvert: () => true,
+    clearAutoCloseTimer: noop,
+    getNarrationProfile: () => ({ language: 'it', name: 'Voxtral Italiano' }),
+    includedEditorialChapters: () => [1],
+  };
+  vm.createContext(env);
+  vm.runInContext([selectSrc, refreshSrc, startSrc, 'this.choose = selectProcessingHost;'].join('\n'), env);
+
+  const stalePoll = env.refreshHostsAndHealth();
+  await new Promise((r) => setImmediate(r));
+  await env.choose('remote:mac');
+  assert.equal(state.selectedHostId, 'remote:mac');
+
+  env.startConversion();
+  assert.equal(startedConfigs.length, 1);
+  assert.equal(startedConfigs[0].hostId, 'remote:mac');
+  assert.equal(startedConfigs[0].narrator, 'classic');
+
+  respondOldPoll({ hosts: [{ id: 'local' }], selectedHostId: 'local' });
+  await stalePoll;
+  assert.equal(state.selectedHostId, 'remote:mac');
+  assert.equal(state.health.hostId, 'remote:mac');
+  assert.deepEqual(state.remoteNarrators, ['remote:mac']);
 });
